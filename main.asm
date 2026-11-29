@@ -91,6 +91,7 @@ MainLoop:
 ; Inputs:     None | Outputs: None | Registers Changed: None (Exits)
 
 test_kbd_loop:
+    call ProcessGameControls
     ; Concurrent key test: Hold RIGHT + LSHIFT + SPACE simultaneously, press ESC to exit
     cmp byte [key_states + KEY_ESC], 1
     je test_kbd_done
@@ -1992,3 +1993,103 @@ spr_flagpole_flag:
     db 00h,00h,00h,00h,00h,00h,00h,0Ah,0Ah,00h,00h,00h,00h,00h,00h,00h
     db 00h,00h,00h,00h,00h,00h,00h,0Ah,0Ah,00h,00h,00h,00h,00h,00h,00h
     db 00h,00h,00h,00h,00h,00h,00h,0Ah,0Ah,00h,00h,00h,00h,00h,00h,00h
+
+; ==============================================================================
+; MODULE 7 (PART B): KEY STATE BINDING & CONTROL INPUTS
+; Author: Talia (Phase 3 - Step 2)
+; ==============================================================================
+
+; Functional Input Flags (Updated every frame by ProcessGameControls)
+ctrl_move_dir       db  0           ; -1 (0FFh) = Left, 0 = Neutral, 1 = Right
+ctrl_run_held       db  0           ; 1 = Left Shift held (Run), 0 = Walk
+ctrl_jump_held      db  0           ; 1 = Spacebar currently held down
+ctrl_jump_pressed   db  0           ; 1 = Spacebar newly pressed this frame (edge trigger)
+ctrl_pause_pressed  db  0           ; 1 = 'P' newly pressed this frame (edge trigger)
+ctrl_esc_pressed    db  0           ; 1 = 'ESC' newly pressed this frame (edge trigger)
+
+; Previous-frame edge-detection latches (prevents rapid toggling while held)
+prev_key_space      db  0
+prev_key_p          db  0
+prev_key_esc        db  0
+
+; Procedure: ProcessGameControls
+; Purpose:   Reads Amna's 128-byte key_states lookup table and binds raw hardware
+;            key states into clean functional game flags (movement direction,
+;            run modifier, jump hold/edge trigger, pause edge trigger, and ESC).
+; Inputs:    Reads [key_states + scan_code] and previous frame key latches
+; Outputs:   Updates ctrl_move_dir, ctrl_run_held, ctrl_jump_held,
+;            ctrl_jump_pressed, ctrl_pause_pressed, and ctrl_esc_pressed
+; Registers: Preserves ALL
+ProcessGameControls:
+    push ax
+    push bx
+
+    ; 1. Horizontal Direction Binding (Left Arrow = -1, Right Arrow = +1)
+    xor al, al                      ; AL = 0 (default neutral direction)
+
+    cmp byte [key_states + KEY_LEFT], 1
+    jne .check_right
+    dec al                          ; AL = -1 (0FFh) for Left
+
+.check_right:
+    cmp byte [key_states + KEY_RIGHT], 1
+    jne .store_dir
+    inc al                          ; AL += 1 (+1 if Right only, 0 if Left+Right)
+
+.store_dir:
+    mov [ctrl_move_dir], al
+
+    ; 2. Run Modifier Binding (Left Shift)
+    mov al, [key_states + KEY_LSHIFT]
+    mov [ctrl_run_held], al
+
+    ; 3. Jump Binding (Spacebar - continuous hold + single-press edge trigger)
+    mov al, [key_states + KEY_SPACE]
+    mov [ctrl_jump_held], al
+
+    mov bl, [prev_key_space]
+    mov [prev_key_space], al        ; Update latch for next frame
+
+    xor ah, ah
+    cmp al, 1
+    jne .store_jump_edge
+    cmp bl, 0
+    jne .store_jump_edge
+    mov ah, 1
+
+.store_jump_edge:
+    mov [ctrl_jump_pressed], ah
+
+    ; 4. Pause Toggle Binding ('P' Key - rising edge trigger only)
+    mov al, [key_states + KEY_P]
+    mov bl, [prev_key_p]
+    mov [prev_key_p], al
+
+    xor ah, ah
+    cmp al, 1
+    jne .store_pause_edge
+    cmp bl, 0
+    jne .store_pause_edge
+    mov ah, 1
+
+.store_pause_edge:
+    mov [ctrl_pause_pressed], ah
+
+    ; 5. Escape / Back-to-Title Binding ('ESC' Key - rising edge trigger only)
+    mov al, [key_states + KEY_ESC]
+    mov bl, [prev_key_esc]
+    mov [prev_key_esc], al
+
+    xor ah, ah
+    cmp al, 1
+    jne .store_esc_edge
+    cmp bl, 0
+    jne .store_esc_edge
+    mov ah, 1
+
+.store_esc_edge:
+    mov [ctrl_esc_pressed], ah
+
+    pop bx
+    pop ax
+    ret
