@@ -61,40 +61,45 @@ start:
     call CleanExit                  ; Returns to DOS safely
 
 ; Subroutine:SetupProgram
-; Purpose: Initializes system components, off-screen frame buffer, and variables.
+; Purpose: Initializes system components, off-screen frame buffer, and interrupts.
 ; Inputs: None | Outputs: None | Registers Preserved: ALL
 SetupProgram:
     call InitVideoMode13h           ; Switch to VGA Mode 13h (320x200)
     call InitFrameBuffer            ; Allocate off-screen render buffer
     call HookKeyboardISR            ; Hook INT 09h custom keyboard handler
+    call HookTimerISR               ; Hook INT 08h system timer handler
     ret
 
 ;Subroutine: MainLoop
-;Purpose:    Tests Module 5 double buffering and Module 6 smooth camera scrolling.
+;Purpose:    Tests Module 7 keyboard input + Module 8 timer FPS lock & 1s clock.
 ;Inputs:     None | Outputs: None | Registers Preserved: ALL
 MainLoop:
     push ax
     push cx
 
     call ResetMap                   ; Copy original map into working map
-
-   push COLOR_SKY
-    call ClearFrameBuffer           ; Fill off-screen buffer with sky blue
-
-    call DrawScrolledMap            ; Render scrolled map into off-screen buffer
-    call FlipFrameBuffer            ; Copy off-screen buffer to VGA screen (0A000h)
-
-    jmp test_kbd_loop               ; Run concurrent key test (ESC exits cleanly)
-
-; Subroutine: CleanExit
-; Purpose:    Safely restores execution state and returns control to DOS.
-; Inputs:     None | Outputs: None | Registers Changed: None (Exits)
+    mov word [level_time], START_TIME
 
 test_kbd_loop:
-    call ProcessGameControls
+    call WaitNextFrame              ; Lock loop speed to hardware timer tick (18.2 FPS)
+    call UpdateGameClock            ; Decrement level_time every 1 real second
+    call ProcessGameControls        ; Read key_states flags (Talia's input mapper)
+
     ; Concurrent key test: Hold RIGHT + LSHIFT + SPACE simultaneously, press ESC to exit
     cmp byte [key_states + KEY_ESC], 1
     je test_kbd_done
+
+    push COLOR_SKY
+    call ClearFrameBuffer           ; Fill off-screen buffer with sky blue
+    call DrawScrolledMap            ; Render scrolled map into off-screen buffer
+
+    ; Draw black HUD strip at top of off-screen buffer
+    push 0
+    push 0
+    push SCREEN_WIDTH
+    push HUD_HEIGHT
+    push COLOR_BLACK
+    call FillRect
 
     ; Visual feedback on top-left HUD bar (row 0) for concurrent presses:
     ; Square 1 (x=4): Left Arrow | Square 2 (x=20): Right Arrow
@@ -122,7 +127,7 @@ test_kbd_loop:
     cmp byte [key_states + KEY_LSHIFT], 1
     mov ax, 0
     jne .draw_shift
-    mov ax, 14
+    mov ax, 14                      ; Color 14 (yellow) if pressed
 .draw_shift:
     push 36
     push 4
@@ -143,12 +148,19 @@ test_kbd_loop:
     push ax
     call FillRect
 
+    call FlipFrameBuffer            ; Copy completed off-screen buffer to VGA 0A000h
     jmp test_kbd_loop
 
 test_kbd_done:
+    pop cx
     pop ax
     ret
+
+; Subroutine: CleanExit
+; Purpose:    Safely restores vectors, text mode, and returns control to DOS.
+; Inputs:     None | Outputs: None | Registers Changed: None (Exits)
 CleanExit:
+    call UnhookTimerISR             ; Restore original INT 08h vector BEFORE exit
     call UnhookKeyboardISR          ; Restore original INT 09h vector BEFORE exit
     call RestoreTextMode            ; Restore 80x25 text mode before exit
     mov ah, 4Ch                     ; INT 21h, AH=4Ch: Terminate Program
@@ -2093,3 +2105,173 @@ ProcessGameControls:
     pop bx
     pop ax
     ret
+
+; ==============================================================================
+; MODULE 8: SYSTEM TIMER INTERRUPT (INT 08h) & GAME CLOCK
+; Author: Rayyan (Phase 3 - Step 3)
+; ==============================================================================
+
+; Timer Constants (18.2065 Hz standard BIOS PIT tick rate = ~18.2 FPS)
+TIMER_INT_VEC       equ 08h         ; Hardware IRQ0 system timer interrupt
+TICKS_PER_SECOND    equ 18          ; Base ticks per second (18.2 Hz)
+LEAP_SEC_INTERVAL   equ 5           ; Add 1 extra tick every 5s (5 * 18.2 = 91 ticks)
+
+; Procedure: HookTimerISR
+; Purpose:   Saves the original BIOS INT 08h interrupt vector and installs our
+;            custom TimerISR handler via DOS INT 21h services (AH=35h / AH=25h).
+; Inputs:    None
+; Outputs:   Saves [old_timer_off], [old_timer_seg], sets [timer_hooked] = 1
+; Registers: Preserves ALL
+HookTimerISR:
+    push ax
+    push bx
+    push dx
+    push ds
+    push es
+
+    ; Avoid double-hooking if already active
+    cmp byte [cs:timer_hooked], 1
+    je hooktimer_exit
+
+    ; Get existing INT 08h vector -> ES:BX
+    mov ah, 35h
+    mov al, TIMER_INT_VEC
+    int 21h
+    mov [cs:old_timer_off], bx
+    mov [cs:old_timer_seg], es
+
+    ; Install custom TimerISR -> DS:DX
+    cli                             ; Disable interrupts while updating IVT
+    mov ax, cs
+    mov ds, ax
+    mov dx, TimerISR
+    mov ah, 25h
+    mov al, TIMER_INT_VEC
+    int 21h
+    mov byte [cs:timer_hooked], 1
+    sti                             ; Re-enable interrupts
+
+hooktimer_exit:
+    pop es
+    pop ds
+    pop dx
+    pop bx
+    pop ax
+    ret
+
+; Procedure: UnhookTimerISR
+; Purpose:   Restores the original BIOS INT 08h interrupt vector on program exit
+;            so DOSBox clock and system timers remain completely intact.
+; Inputs:    None
+; Outputs:   Restores IVT entry 08h if [timer_hooked] == 1
+; Registers: Preserves ALL
+UnhookTimerISR:
+    push ax
+    push dx
+    push ds
+
+    cmp byte [cs:timer_hooked], 1
+    jne unhooktimer_exit
+
+    cli                             ; Disable interrupts while restoring IVT
+    mov dx, [cs:old_timer_off]
+    mov ds, [cs:old_timer_seg]
+    mov ah, 25h
+    mov al, TIMER_INT_VEC
+    int 21h
+    mov byte [cs:timer_hooked], 0
+    sti                             ; Re-enable interrupts
+
+unhooktimer_exit:
+    pop ds
+    pop dx
+    pop ax
+    ret
+
+; Interrupt Service Routine: TimerISR
+; Purpose:   Hardware IRQ0 handler (18.2 Hz). Increments [timer_ticks] and
+;            chains directly to the original BIOS INT 08h handler (which sends EOI
+;            and maintains the BIOS time-of-day clock).
+; Inputs:    Hardware IRQ0
+; Outputs:   Increments [cs:timer_ticks]
+; Registers: Preserves ALL (chains via far JMP to original ISR)
+TimerISR:
+    inc word [cs:timer_ticks]       ; Advance monotonic frame/tick counter
+    jmp far [cs:old_timer_off]      ; Chain to original BIOS INT 08h (sends EOI + IRET)
+
+; Procedure: WaitNextFrame
+; Purpose:   Synchronizes the main game loop to a steady 18.2 FPS by waiting
+;            until [timer_ticks] advances past [last_frame_tick].
+;            Prevents CPU-speed dependency without fixed delay loops.
+; Inputs:    Reads [timer_ticks], reads/updates [last_frame_tick]
+; Outputs:   Updates [last_frame_tick] to current tick
+; Registers: Preserves ALL
+WaitNextFrame:
+    push ax
+
+    mov ax, [cs:last_frame_tick]
+
+waitframe_spin:
+    hlt                             ; Yield CPU cleanly until next hardware interrupt
+    cmp ax, [cs:timer_ticks]
+    je waitframe_spin               ; Wait until TimerISR increments timer_ticks
+
+    mov ax, [cs:timer_ticks]
+    mov [cs:last_frame_tick], ax    ; Record tick for current frame
+
+    pop ax
+    ret
+
+; Procedure: UpdateGameClock
+; Purpose:   Counts real elapsed seconds from hardware timer ticks and decrements
+;            [level_time] once per second (from 300 down to 0).
+;            Freezes countdown when game is paused (game_state == 2) or inactive.
+; Inputs:    Reads [game_state], updates [sec_tick_accum], [sec_leap_count], [level_time]
+; Outputs:   Decrements [level_time] by 1 every real second
+; Registers: Preserves ALL
+UpdateGameClock:
+    push ax
+
+    ; Freeze clock if game is paused (state 2)
+    cmp byte [game_state], 2
+    je updateclock_exit
+
+    ; Do not decrement below 0
+    cmp word [level_time], 0
+    je updateclock_exit
+
+    ; Increment per-second tick accumulator
+    inc byte [sec_tick_accum]
+
+    ; Determine target ticks for this second (18 ticks normally, 19 every 5th second)
+    mov al, TICKS_PER_SECOND
+    cmp byte [sec_leap_count], LEAP_SEC_INTERVAL - 1
+    jb updateclock_check_target
+    inc al                          ; 19 ticks on 5th second -> exact 18.2 Hz average
+
+updateclock_check_target:
+    cmp [sec_tick_accum], al
+    jb updateclock_exit
+
+    ; One full real second has elapsed
+    mov byte [sec_tick_accum], 0
+    inc byte [sec_leap_count]
+    cmp byte [sec_leap_count], LEAP_SEC_INTERVAL
+    jb updateclock_dec_time
+    mov byte [sec_leap_count], 0
+
+updateclock_dec_time:
+    dec word [level_time]           ; Count down 1 second on HUD clock
+
+updateclock_exit:
+    pop ax
+    ret
+
+;Module 8: Timer & Game Clock Variables
+old_timer_off       dw  0000h       ; Original BIOS INT 08h offset
+old_timer_seg       dw  0000h       ; Original BIOS INT 08h segment
+timer_hooked        db  0           ; 1 = Custom INT 08h active, 0 = Restored
+timer_ticks         dw  0000h       ; Monotonic tick counter incremented by TimerISR
+last_frame_tick     dw  0000h       ; Last processed tick for FPS synchronization
+sec_tick_accum      db  0           ; Sub-second tick counter (0..18)
+sec_leap_count      db  0           ; 5-second leap counter for 18.2 Hz precision
