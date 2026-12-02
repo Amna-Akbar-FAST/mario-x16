@@ -71,24 +71,41 @@ SetupProgram:
     ret
 
 ;Subroutine: MainLoop
-;Purpose:    Tests Module 7 keyboard input + Module 8 timer FPS lock & 1s clock.
+;Purpose:    Runs playable Phase 4 physics, collision, camera, and double-buffered loop.
 ;Inputs:     None | Outputs: None | Registers Preserved: ALL
 MainLoop:
     push ax
+    push bx
     push cx
+    push dx
 
     call ResetMap                   ; Copy original map into working map
+    call InitMarioPhysics           ; Place Mario at spawn (32, 144) with zero velocity
     mov word [level_time], START_TIME
 
-test_kbd_loop:
+main_game_loop:
     call WaitNextFrame              ; Lock loop speed to hardware timer tick (18.2 FPS)
     call UpdateGameClock            ; Decrement level_time every 1 real second
     call ProcessGameControls        ; Read key_states flags (Talia's input mapper)
 
-    ; Concurrent key test: Hold RIGHT + LSHIFT + SPACE simultaneously, press ESC to exit
+    ; Exit test loop cleanly when ESC is pressed
     cmp byte [key_states + KEY_ESC], 1
-    je test_kbd_done
+    je main_loop_done
 
+    ; Run Module 9 & 10: 8.8 Fixed-Point Physics + Single-Axis Tile Collision
+    call UpdateMarioPhysics
+
+    ; Respawn Mario at start if pit death triggered (mario_dead_flag == 1)
+    cmp byte [mario_dead_flag], 1
+    jne .skip_respawn
+    call ResetMap
+    call InitMarioPhysics
+.skip_respawn:
+
+    ; Run Module 6: Update scrolling camera & invisible left/right level bounds
+    call UpdateCamera
+
+    ; Render Frame into off-screen buffer (Module 5)
     push COLOR_SKY
     call ClearFrameBuffer           ; Fill off-screen buffer with sky blue
     call DrawScrolledMap            ; Render scrolled map into off-screen buffer
@@ -101,58 +118,39 @@ test_kbd_loop:
     push COLOR_BLACK
     call FillRect
 
-    ; Visual feedback on top-left HUD bar (row 0) for concurrent presses:
-    ; Square 1 (x=4): Left Arrow | Square 2 (x=20): Right Arrow
-    ; Square 3 (x=36): Left Shift | Square 4 (x=52): Spacebar
-    xor ah, ah
-    mov al, [key_states + KEY_LEFT]
-    shl al, 2                       ; Color 0 (black) if released, 4 (red) if pressed
-    push 4
-    push 4
-    push 8
-    push 8
-    push ax
-    call FillRect
+    ; Draw Mario sprite at screen coordinates (world_x - camera_x, world_y)
+    mov ax, [mario_world_x]
+    mov al, ah
+    xor ah, ah                      ; AX = whole-pixel mario_world_x
+    sub ax, [camera_x]              ; AX = screen_x
+    push ax                         ; Param 1: screen_x
 
-    xor ah, ah
-    mov al, [key_states + KEY_RIGHT]
-    shl al, 1                       ; Color 0 if released, 2 (green) if pressed
-    push 20
-    push 4
-    push 8
-    push 8
-    push ax
-    call FillRect
+    mov ax, [mario_world_y]
+    mov al, ah
+    xor ah, ah                      ; AX = whole-pixel mario_world_y
+    push ax                         ; Param 2: screen_y
 
-    cmp byte [key_states + KEY_LSHIFT], 1
-    mov ax, 0
-    jne .draw_shift
-    mov ax, 14                      ; Color 14 (yellow) if pressed
-.draw_shift:
-    push 36
-    push 4
-    push 8
-    push 8
-    push ax
-    call FillRect
+    push mario_small_idle           ; Param 3: sprite bitmap address (Talia's Module 4 asset)
 
-    cmp byte [key_states + KEY_SPACE], 1
-    mov ax, 0
-    jne .draw_space
-    mov ax, 15                      ; Color 15 (white) if pressed
-.draw_space:
-    push 52
-    push 4
-    push 8
-    push 8
-    push ax
-    call FillRect
+    xor ax, ax
+    cmp byte [mario_facing_dir], 1  ; 1 = facing left -> set horizontal flip flag
+    jne .mario_flags_ready
+    or ax, SPR_FLAG_FLIP_H
+.mario_flags_ready:
+    cmp byte [mario_form], 1        ; 1 = Super Mario -> set tall 16x32 flag
+    jne .mario_push_flags
+    or ax, SPR_FLAG_TALL
+.mario_push_flags:
+    push ax                         ; Param 4: sprite flags
+    call DrawSprite
 
     call FlipFrameBuffer            ; Copy completed off-screen buffer to VGA 0A000h
-    jmp test_kbd_loop
+    jmp main_game_loop
 
-test_kbd_done:
+main_loop_done:
+    pop dx
     pop cx
+    pop bx
     pop ax
     ret
 
@@ -2266,7 +2264,464 @@ updateclock_dec_time:
 updateclock_exit:
     pop ax
     ret
+; ==============================================================================
+; MODULE 9 & MODULE 10: 8.8 FIXED-POINT PHYSICS & TILE COLLISION
+; Author: Rayyan (Phase 4 - Step 1)
+; ==============================================================================
 
+; Collision & Physics Constants
+MARIO_HITBOX_W      equ 16          ; Mario collision width (16 px)
+MARIO_H_SMALL       equ 16          ; Small Mario height (16 px)
+MARIO_H_SUPER       equ 32          ; Super Mario height (32 px)
+PIT_DEATH_Y         equ 192         ; World Y threshold for bottomless pit death
+MARIO_SPAWN_X       equ 2000h       ; 32.0 px in 8.8 fixed-point (32 << 8)
+MARIO_SPAWN_Y       equ 9000h       ; 144.0 px in 8.8 fixed-point (144 << 8, row 9)
+MARIO_SPAWN_Y_SUPER equ 8000h       ; 128.0 px in 8.8 fixed-point (128 << 8, tall)
+
+; Procedure: InitMarioPhysics
+; Purpose:   Resets Mario's 8.8 fixed-point position, velocity, ground state,
+;            camera offset, and pit-death flag for level start or respawn.
+; Inputs:    Reads [mario_form]
+; Outputs:   Initializes [mario_world_x], [mario_world_y], [mario_vx], [mario_vy],
+;            [mario_on_ground], [mario_facing_dir], [mario_dead_flag], [camera_x]
+; Registers: Preserves ALL
+InitMarioPhysics:
+    push ax
+
+    mov word [mario_world_x], MARIO_SPAWN_X
+    mov word [mario_world_y], MARIO_SPAWN_Y
+    cmp byte [mario_form], 1
+    jne .set_zero_vel
+    mov word [mario_world_y], MARIO_SPAWN_Y_SUPER
+
+.set_zero_vel:
+    mov word [mario_vx], 0000h
+    mov word [mario_vy], 0000h
+    mov byte [mario_on_ground], 1
+    mov byte [mario_facing_dir], 0  ; 0 = Right, 1 = Left
+    mov byte [mario_jump_held], 0
+    mov byte [mario_dead_flag], 0
+    mov word [camera_x], 0000h
+
+    pop ax
+    ret
+
+; Procedure: IsTileSolid
+; Purpose:   Checks whether a given tile code blocks Mario's movement.
+;            Solid tiles are 01h (Ground) through 0Ah (Stair).
+;            Non-solid tiles are 00h (Sky), 0Bh (Coin), and 0Ch (Flagpole).
+; Inputs:    AL = tile_code (00h..0Ch)
+; Outputs:   CF = 1 if solid, CF = 0 if non-solid
+; Registers: Modifies FLAGS only; preserves ALL general registers
+IsTileSolid:
+    cmp al, TILE_GROUND             ; 01h
+    jb .not_solid
+    cmp al, TILE_STAIR              ; 0Ah
+    ja .not_solid
+    stc                             ; Solid (01h..0Ah)
+    ret
+.not_solid:
+    clc                             ; Passable (00h, 0Bh, 0Ch)
+    ret
+
+; Procedure: CheckPointSolid
+; Purpose:   Queries GetTile at world pixel (BX, DX), collects free coins (0Bh)
+;            automatically on touch, and reports if the tile is solid.
+; Inputs:    BX = world_x (pixels), DX = world_y (pixels)
+; Outputs:   CF = 1 if solid tile, CF = 0 if passable; AL = tile_code
+; Registers: Modifies AX and FLAGS; preserves BX, CX, DX, SI, DI
+CheckPointSolid:
+    push bx
+    push dx
+
+    ; Above top of map (y < 0) is treated as passable sky
+    cmp dx, 0
+    jl .point_passable
+
+    push bx                         ; Param 1: px
+    push dx                         ; Param 2: py
+    call GetTile                    ; Returns AL = tile_code
+
+    ; Auto-collect free-floating coins (TILE_COIN = 0Bh) on contact
+    cmp al, TILE_COIN
+    jne .test_solidity
+    call CollectWorldCoin
+    clc
+    jmp .point_done
+
+.test_solidity:
+    call IsTileSolid                ; Sets CF = 1 if solid (01h..0Ah)
+    jmp .point_done
+
+.point_passable:
+    mov al, TILE_SKY
+    clc
+
+.point_done:
+    pop dx
+    pop bx
+    ret
+
+; Procedure: CollectWorldCoin
+; Purpose:   Replaces a touched TILE_COIN at world pixel (BX, DX) with TILE_SKY
+;            and increments [coins] (with 100-coin 1-UP rollover) and score (+200).
+; Inputs:    BX = world_x (pixels), DX = world_y (pixels)
+; Outputs:   Updates [level_map_work], [coins], [lives], [score_low], [score_high]
+; Registers: Preserves ALL
+CollectWorldCoin:
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+
+    cmp bx, LEVEL_WIDTH_PX
+    jae .coin_exit
+    cmp dx, PIT_DEATH_Y
+    jae .coin_exit
+
+    ; Compute map offset = (row * 60) + col
+    shr bx, 4                       ; BX = col
+    shr dx, 4                       ; DX = row
+    mov si, dx
+    shl si, 6                       ; row * 64
+    mov cx, dx
+    shl cx, 2                       ; row * 4
+    sub si, cx                      ; row * 60
+    add si, bx                      ; row * 60 + col
+
+    mov byte [level_map_work + si], TILE_SKY
+
+    ; Increment coin count (wrap at 100 -> +1 life)
+    inc byte [coins]
+    cmp byte [coins], 100
+    jb .add_coin_score
+    mov byte [coins], 0
+    cmp byte [lives], MAX_LIVES
+    jae .add_coin_score
+    inc byte [lives]
+
+.add_coin_score:
+    add word [score_low], 200
+    adc word [score_high], 0
+
+.coin_exit:
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+; Procedure: UpdateMarioPhysics
+; Purpose:   Executes full 8.8 fixed-point horizontal & vertical physics with
+;            single-axis tile collision detection, variable jump height,
+;            ceiling head-bump reaction, floor snapping, and pit death.
+; Inputs:    Reads [key_states], updates [mario_world_x], [mario_world_y],
+;            [mario_vx], [mario_vy], [mario_on_ground], [mario_dead_flag]
+; Outputs:   Updated Mario physics & collision state for current frame
+; Registers: Preserves ALL
+UpdateMarioPhysics:
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+
+    ; ==========================================================================
+    ; STEP 1: HORIZONTAL ACCELERATION, SPRINT CAP, & FRICTION (8.8 FIXED-POINT)
+    ; ==========================================================================
+    ; Determine active max horizontal speed (walk vs run with Left Shift)
+    mov di, PHYS_MAX_WALK           ; Default max walk = 0180h (1.5 px/frame)
+    cmp byte [key_states + KEY_LSHIFT], 1
+    jne .check_horiz_keys
+    mov di, PHYS_MAX_RUN            ; Sprint max run = 0280h (2.5 px/frame)
+
+.check_horiz_keys:
+    mov al, [key_states + KEY_LEFT]
+    mov ah, [key_states + KEY_RIGHT]
+
+    ; Both or neither pressed -> apply friction deceleration toward 0
+    cmp al, ah
+    je .apply_friction
+
+    cmp ah, 1
+    je .accel_right
+
+    ; --- Accelerate Left ---
+    mov byte [mario_facing_dir], 1  ; Facing left
+    mov ax, [mario_vx]
+    sub ax, PHYS_ACCEL              ; vx -= 0.125 px/frame
+    mov bx, di
+    neg bx                          ; BX = -max_speed
+    cmp ax, bx
+    jge .store_vx
+    mov ax, bx                      ; Clamp to -max_speed
+    jmp .store_vx
+
+.accel_right:
+    ; --- Accelerate Right ---
+    mov byte [mario_facing_dir], 0  ; Facing right
+    mov ax, [mario_vx]
+    add ax, PHYS_ACCEL              ; vx += 0.125 px/frame
+    cmp ax, di
+    jle .store_vx
+    mov ax, di                      ; Clamp to +max_speed
+    jmp .store_vx
+
+.apply_friction:
+    mov ax, [mario_vx]
+    cmp ax, 0
+    je .store_vx
+    jl .friction_negative
+
+    ; Positive vx -> subtract friction without overshooting below 0
+    sub ax, PHYS_FRICTION
+    jge .store_vx
+    xor ax, ax
+    jmp .store_vx
+
+.friction_negative:
+    ; Negative vx -> add friction without overshooting above 0
+    add ax, PHYS_FRICTION
+    jle .store_vx
+    xor ax, ax
+
+.store_vx:
+    mov [mario_vx], ax
+
+    ; ==========================================================================
+    ; STEP 2: HORIZONTAL MOVEMENT & SINGLE-AXIS X TILE COLLISION
+    ; ==========================================================================
+    mov ax, [mario_world_x]
+    add ax, [mario_vx]              ; Candidate new 8.8 world_x
+
+    ; Prevent negative underflow past world X = 0
+    cmp ax, 0
+    jge .check_x_right_limit
+    xor ax, ax
+    mov word [mario_vx], 0
+    jmp .commit_x_candidate
+
+.check_x_right_limit:
+    cmp ax, (LEVEL_WIDTH_PX - MARIO_HITBOX_W) << 8
+    jbe .commit_x_candidate
+    mov ax, (LEVEL_WIDTH_PX - MARIO_HITBOX_W) << 8
+    mov word [mario_vx], 0
+
+.commit_x_candidate:
+    mov [mario_world_x], ax
+
+    ; Extract whole-pixel bounding box:
+    ;   left_x   = high byte of mario_world_x
+    ;   right_x  = left_x + 15
+    ;   top_y    = high byte of mario_world_y + 1 (1px inset prevents snagging)
+    ;   bottom_y = high byte of mario_world_y + height - 2
+    mov bx, [mario_world_x]
+    mov bl, bh
+    xor bh, bh                      ; BX = left_x (pixels)
+
+    mov dx, [mario_world_y]
+    mov dl, dh
+    xor dh, dh                      ; DX = top_y (pixels)
+
+    mov si, dx
+    add si, MARIO_H_SMALL - 2       ; Bottom sample Y for Small Mario
+    cmp byte [mario_form], 1
+    jne .x_sample_y_ready
+    add si, 16                      ; Bottom sample Y for Super Mario (+16px)
+.x_sample_y_ready:
+    inc dx                          ; Top sample Y = top_y + 1
+
+    ; Check direction of horizontal motion
+    cmp word [mario_vx], 0
+    jg .check_right_wall
+    jl .check_left_wall
+    jmp .step_jump_and_gravity
+
+.check_right_wall:
+    ; Sample right edge (BX + 15) at top_y (DX) and bottom_y (SI)
+    add bx, MARIO_HITBOX_W - 1      ; BX = right_x
+    call CheckPointSolid
+    jc .resolve_right_wall
+
+    push dx
+    mov dx, si                      ; Sample bottom-right corner
+    call CheckPointSolid
+    pop dx
+    jnc .step_jump_and_gravity
+
+.resolve_right_wall:
+    ; Snap flush to left face of collided tile: tile_left_x - 16
+    and bx, 0FFF0h                  ; Tile left edge in pixels
+    sub bx, MARIO_HITBOX_W          ; Flush Mario left_x
+    mov ah, bl
+    xor al, al
+    mov [mario_world_x], ax
+    mov word [mario_vx], 0
+    jmp .step_jump_and_gravity
+
+.check_left_wall:
+    ; Sample left edge (BX) at top_y (DX) and bottom_y (SI)
+    call CheckPointSolid
+    jc .resolve_left_wall
+
+    push dx
+    mov dx, si                      ; Sample bottom-left corner
+    call CheckPointSolid
+    pop dx
+    jnc .step_jump_and_gravity
+
+.resolve_left_wall:
+    ; Snap flush to right face of collided tile: tile_left_x + 16
+    and bx, 0FFF0h
+    add bx, TILE_SIZE
+    mov ah, bl
+    xor al, al
+    mov [mario_world_x], ax
+    mov word [mario_vx], 0
+
+    ; ==========================================================================
+    ; STEP 3: JUMP INITIATION, VARIABLE JUMP CUT-OFF, & GRAVITY
+    ; ==========================================================================
+.step_jump_and_gravity:
+    mov al, [key_states + KEY_SPACE]
+
+    ; Check for new jump press while standing on ground
+    cmp al, 1
+    jne .space_released
+    cmp byte [mario_on_ground], 1
+    jne .apply_gravity
+    cmp byte [mario_jump_held], 0
+    jne .apply_gravity
+
+    ; Start jump!
+    mov word [mario_vy], PHYS_JUMP_START  ; -5.5 px/frame (0FA80h)
+    mov byte [mario_on_ground], 0
+    mov byte [mario_jump_held], 1
+    jmp .apply_gravity
+
+.space_released:
+    mov byte [mario_jump_held], 0   ; Allow next jump once landed
+
+    ; Variable jump height: if moving upward faster than -2.0 px/frame (0FE00h),
+    ; clamp upward velocity to PHYS_JUMP_CUTOFF when Spacebar is released early
+    mov ax, [mario_vy]
+    cmp ax, PHYS_JUMP_CUTOFF        ; Signed compare (both negative)
+    jge .apply_gravity
+    mov word [mario_vy], PHYS_JUMP_CUTOFF
+
+.apply_gravity:
+    mov ax, [mario_vy]
+    add ax, PHYS_GRAVITY            ; vy += 0.25 px/frame (0040h)
+    cmp ax, PHYS_MAX_FALL           ; Clamp terminal fall speed to +4.0 px/frame (0400h)
+    jle .store_vy
+    mov ax, PHYS_MAX_FALL
+.store_vy:
+    mov [mario_vy], ax
+
+    ; ==========================================================================
+    ; STEP 4: VERTICAL MOVEMENT, SINGLE-AXIS Y COLLISION, & PIT DEATH
+    ; ==========================================================================
+    mov ax, [mario_world_y]
+    add ax, [mario_vy]              ; Candidate new 8.8 world_y
+    mov [mario_world_y], ax
+
+    ; Extract whole-pixel coordinates for vertical collision
+    mov bx, [mario_world_x]
+    mov bl, bh
+    xor bh, bh                      ; BX = left_x
+    add bx, 2                       ; Left sample X = left_x + 2 (2px inset)
+
+    mov si, bx
+    add si, MARIO_HITBOX_W - 5      ; Right sample X = left_x + 13 (2px inset)
+
+    mov dx, [mario_world_y]
+    mov dl, dh
+    xor dh, dh                      ; DX = top_y (signed)
+
+    ; Check Pit Death (whole-pixel Y >= 192)
+    cmp dx, PIT_DEATH_Y
+    jl .check_vertical_dir
+    mov byte [mario_dead_flag], 1
+    jmp .physics_exit
+
+.check_vertical_dir:
+    cmp word [mario_vy], 0
+    jl .check_ceiling
+    jmp .check_floor
+
+.check_ceiling:
+    ; Moving upward: sample top_y (DX) at left_sample (BX) and right_sample (SI)
+    cmp dx, 0
+    jl .physics_exit                ; Above top screen edge, allow arc
+
+    call CheckPointSolid
+    jc .resolve_ceiling
+
+    push bx
+    mov bx, si
+    call CheckPointSolid
+    pop bx
+    jnc .physics_exit
+
+.resolve_ceiling:
+    ; Head-bump reaction: snap Mario's top edge below the hit tile and zero vy
+    and dx, 0FFF0h                  ; Tile top Y
+    add dx, TILE_SIZE               ; Tile bottom Y
+    mov ah, dl
+    xor al, al
+    mov [mario_world_y], ax
+    mov word [mario_vy], 0
+    jmp .physics_exit
+
+.check_floor:
+    ; Moving downward or standing: compute foot_y = top_y + height
+    add dx, MARIO_H_SMALL
+    cmp byte [mario_form], 1
+    jne .floor_y_ready
+    add dx, 16
+.floor_y_ready:
+    ; Check pit death at feet if top_y < 192
+    cmp dx, PIT_DEATH_Y
+    jge .airborne_state
+
+    call CheckPointSolid
+    jc .resolve_floor
+
+    push bx
+    mov bx, si
+    call CheckPointSolid
+    pop bx
+    jc .resolve_floor
+
+.airborne_state:
+    mov byte [mario_on_ground], 0
+    jmp .physics_exit
+
+.resolve_floor:
+    ; Snap feet cleanly onto top surface of floor tile
+    and dx, 0FFF0h                  ; Floor tile top Y
+    sub dx, MARIO_H_SMALL
+    cmp byte [mario_form], 1
+    jne .snap_mario_y
+    sub dx, 16
+.snap_mario_y:
+    mov ah, dl
+    xor al, al
+    mov [mario_world_y], ax
+    mov word [mario_vy], 0
+    mov byte [mario_on_ground], 1
+
+.physics_exit:
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
 ;Module 8: Timer & Game Clock Variables
 old_timer_off       dw  0000h       ; Original BIOS INT 08h offset
 old_timer_seg       dw  0000h       ; Original BIOS INT 08h segment
@@ -2275,3 +2730,8 @@ timer_ticks         dw  0000h       ; Monotonic tick counter incremented by Time
 last_frame_tick     dw  0000h       ; Last processed tick for FPS synchronization
 sec_tick_accum      db  0           ; Sub-second tick counter (0..18)
 sec_leap_count      db  0           ; 5-second leap counter for 18.2 Hz precision
+
+;Module 9 & 10: Physics & Collision State Variables
+mario_facing_dir    db  0           ; 0 = Facing Right, 1 = Facing Left
+mario_jump_held     db  0           ; 1 = Jump button held from current takeoff
+mario_dead_flag     db  0           ; 1 = Pit death triggered (y >= 192)
