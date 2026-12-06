@@ -51,7 +51,29 @@ PHYS_JUMP_CUTOFF  equ 0FE00h      ; Variable jump cut-off (-2.0 px/frame)
 PHYS_MAX_FALL     equ 0400h       ; Max terminal fall speed (4.0 px/frame)
 PHYS_STOMP_BOUNCE equ 0FD00h      ; Stomp bounce speed (-3.0 px/frame)
 
+;5.Enemy & Shell Constants (Phase 4 - Step 2)
+ENEMY_REC_SIZE      equ 12          ; Bytes per enemy record
+ETYPE_NONE          equ 0
+ETYPE_GOOMBA        equ 1
+ETYPE_KOOPA         equ 2
 
+ESTATE_INACTIVE     equ 0           ; Waiting > 1 tile off right screen edge
+ESTATE_WALKING      equ 1
+ESTATE_FLAT         equ 2           ; Flattened Goomba (~1s timer)
+ESTATE_SHELL_IDLE   equ 3           ; Stationary Koopa shell
+ESTATE_SHELL_SLIDE  equ 4           ; Sliding Koopa shell
+
+DIR_LEFT            equ -1
+DIR_RIGHT           equ 1
+
+GOOMBA_SPEED        equ 0080h       ; 0.5 px/frame (8.8)
+KOOPA_SPEED         equ 00C0h       ; 0.75 px/frame (8.8)
+SHELL_SPEED         equ 0300h       ; 3.0 px/frame (8.8)
+PHYS_STOMP_HIGH     equ 0FB80h      ; Higher bounce when Space is held (-4.5 px/frame)
+
+FLAT_TIME_TICKS     equ 18          ; ~1 second at 18.2 FPS
+SHELL_GRACE_TICKS   equ 8           ; 8 frames immunity after kicking shell
+INVULN_TIME_TICKS   equ 36          ; ~2 seconds invulnerability at 18.2 FPSF
 
 
 ; PROGRAM ENTRY POINT & CODE LOGIC
@@ -79,9 +101,12 @@ MainLoop:
     push cx
     push dx
 
+    
     call ResetMap                   ; Copy original map into working map
     call InitMarioPhysics           ; Place Mario at spawn (32, 144) with zero velocity
+    call InitLevelEnemies           ; Load initial Goombas & Koopas into enemy_table
     mov word [level_time], START_TIME
+  
 
 main_game_loop:
     call WaitNextFrame              ; Lock loop speed to hardware timer tick (18.2 FPS)
@@ -94,12 +119,16 @@ main_game_loop:
 
     ; Run Module 9 & 10: 8.8 Fixed-Point Physics + Single-Axis Tile Collision
     call UpdateMarioPhysics
+    call UpdateEnemies
 
-    ; Respawn Mario at start if pit death triggered (mario_dead_flag == 1)
+    call ResolveMarioEnemies
+
+    ; Respawn Mario at start if pit/enemy death triggered (mario_dead_flag == 1)
     cmp byte [mario_dead_flag], 1
     jne .skip_respawn
     call ResetMap
     call InitMarioPhysics
+    call InitLevelEnemies
 .skip_respawn:
 
     ; Run Module 6: Update scrolling camera & invisible left/right level bounds
@@ -130,7 +159,7 @@ main_game_loop:
     xor ah, ah                      ; AX = whole-pixel mario_world_y
     push ax                         ; Param 2: screen_y
 
-    push mario_small_idle           ; Param 3: sprite bitmap address (Talia's Module 4 asset)
+  push spr_mario_small_stand        ; Param 3: sprite bitmap address (Talia's Module 4 asset)
 
     xor ax, ax
     cmp byte [mario_facing_dir], 1  ; 1 = facing left -> set horizontal flip flag
@@ -143,7 +172,7 @@ main_game_loop:
 .mario_push_flags:
     push ax                         ; Param 4: sprite flags
     call DrawSprite
-
+    call DrawEnemies                ; Render Goombas, Koopas, and shells
     call FlipFrameBuffer            ; Copy completed off-screen buffer to VGA 0A000h
     jmp main_game_loop
 
@@ -2429,6 +2458,16 @@ UpdateMarioPhysics:
     push si
     push di
 
+; Save previous frame's feet Y for enemy stomp detection
+    mov ax, [mario_world_y]
+    mov al, ah
+    xor ah, ah
+    add ax, MARIO_H_SMALL
+    cmp byte [mario_form], 1
+    jne .save_prev_feet
+    add ax, 16
+.save_prev_feet:
+    mov [mario_prev_feet_y], ax
     ; ==========================================================================
     ; STEP 1: HORIZONTAL ACCELERATION, SPRINT CAP, & FRICTION (8.8 FIXED-POINT)
     ; ==========================================================================
@@ -2713,11 +2752,638 @@ UpdateMarioPhysics:
     mov [mario_world_y], ax
     mov word [mario_vy], 0
     mov byte [mario_on_ground], 1
+    mov byte [mario_stomp_chain], 0 ; Reset stomp combo on landing
 
 .physics_exit:
     pop di
     pop si
     pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+    ; ==============================================================================
+; MODULE 11: ENEMY AI, SHELL MECHANICS & ENTITY COLLISIONS
+; Author: Amna (Phase 4 - Step 2)
+; ==============================================================================
+
+; Procedure: InitLevelEnemies
+; Purpose:   Copies initial level enemy spawns into active enemy_table.
+InitLevelEnemies:
+    push ax
+    push cx
+    push si
+    push di
+    push ds
+    push es
+
+    mov ax, cs
+    mov ds, ax
+    mov es, ax
+    cld
+
+    mov si, initial_enemies_data
+    mov di, enemy_table
+    mov cx, MAX_ACTIVE_ENEMIES * ENEMY_REC_SIZE
+    rep movsb
+
+    pop es
+    pop ds
+    pop di
+    pop si
+    pop cx
+    pop ax
+    ret
+
+; Procedure: AddScore32
+; Purpose:   Adds 16-bit unsigned points [bp+4] to 32-bit score (clamped at 999,999).
+AddScore32:
+    push bp
+    mov bp, sp
+    push ax
+
+    mov ax, [bp+4]
+    add [score_low], ax
+    adc word [score_high], 0
+
+    ; Clamp at 999,999 (000F:423Fh)
+    cmp word [score_high], 000Fh
+    jb .score_ok
+    ja .clamp_max
+    cmp word [score_low], 423Fh
+    jbe .score_ok
+.clamp_max:
+    mov word [score_high], 000Fh
+    mov word [score_low], 423Fh
+.score_ok:
+    pop ax
+    pop bp
+    ret 2
+
+; Procedure: UpdateEnemies
+; Purpose:   Updates AI, wall/ledge turning, gravity, timers, and shell kills.
+UpdateEnemies:
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+
+    mov si, enemy_table
+    mov cx, MAX_ACTIVE_ENEMIES
+
+.enemy_loop:
+    cmp byte [si + 0], ETYPE_NONE
+    je .next_enemy
+
+    ; Whole-pixel World X
+    mov ax, [si + 4]
+    mov al, ah
+    cbw                             ; AX = signed pixel world_x
+
+    ; Despawn if > 32px left of camera
+    mov dx, [camera_x]
+    sub dx, 32
+    cmp ax, dx
+    jl .despawn_enemy
+
+    ; Activate when within 1 tile (16px) of right screen edge
+    cmp byte [si + 1], ESTATE_INACTIVE
+    jne .check_flat
+
+    mov dx, [camera_x]
+    add dx, SCREEN_WIDTH + TILE_SIZE
+    cmp ax, dx
+    jg .next_enemy
+
+    mov byte [si + 1], ESTATE_WALKING
+    mov byte [si + 2], DIR_LEFT
+    cmp byte [si + 0], ETYPE_GOOMBA
+    je .init_goomba_spd
+    mov word [si + 8], -KOOPA_SPEED
+    jmp .next_enemy
+.init_goomba_spd:
+    mov word [si + 8], -GOOMBA_SPEED
+    jmp .next_enemy
+
+.check_flat:
+    cmp byte [si + 1], ESTATE_FLAT
+    jne .check_grace
+    dec byte [si + 3]
+    jnz .next_enemy
+.despawn_enemy:
+    mov byte [si + 0], ETYPE_NONE
+    jmp .next_enemy
+
+.check_grace:
+    cmp byte [si + 3], 0
+    je .move_horiz
+    dec byte [si + 3]
+
+.move_horiz:
+    cmp byte [si + 1], ESTATE_SHELL_IDLE
+    je .apply_grav
+
+    mov ax, [si + 8]
+    add [si + 4], ax                ; x_fp += vx_fp
+
+    mov bx, [si + 4]
+    mov bl, bh
+    xor bh, bh                      ; BX = pixel X
+
+    mov dx, [si + 6]
+    mov dl, dh
+    xor dh, dh                      ; DX = pixel Y
+
+    cmp byte [si + 2], DIR_LEFT
+    je .check_left
+
+    ; Moving Right: wall check at (X + 16, Y + 8)
+    add bx, 16
+    add dx, 8
+    push bx
+    push dx
+    call GetTile
+    call IsTileSolid
+    jc .flip_dir
+
+    ; Walking Koopa ledge check at (X + 16, Y + 17)
+    cmp byte [si + 0], ETYPE_KOOPA
+    jne .apply_grav
+    cmp byte [si + 1], ESTATE_WALKING
+    jne .apply_grav
+
+    add dx, 9
+    push bx
+    push dx
+    call GetTile
+    call IsTileSolid
+    jnc .flip_dir
+    jmp .apply_grav
+
+.check_left:
+    dec bx
+    add dx, 8
+    push bx
+    push dx
+    call GetTile
+    call IsTileSolid
+    jc .flip_dir
+
+    cmp byte [si + 0], ETYPE_KOOPA
+    jne .apply_grav
+    cmp byte [si + 1], ESTATE_WALKING
+    jne .apply_grav
+
+    add dx, 9
+    push bx
+    push dx
+    call GetTile
+    call IsTileSolid
+    jnc .flip_dir
+    jmp .apply_grav
+
+.flip_dir:
+    neg byte [si + 2]
+    neg word [si + 8]
+
+.apply_grav:
+    mov ax, [si + 10]
+    add ax, PHYS_GRAVITY
+    cmp ax, PHYS_MAX_FALL
+    jle .save_vy
+    mov ax, PHYS_MAX_FALL
+.save_vy:
+    mov [si + 10], ax
+    add [si + 6], ax                ; y_fp += vy_fp
+
+    mov dx, [si + 6]
+    mov dl, dh
+    xor dh, dh
+    cmp dx, PIT_DEATH_Y
+    jge .despawn_enemy
+
+    ; Floor check at (X + 8, Y + 16)
+    mov bx, [si + 4]
+    mov bl, bh
+    xor bh, bh
+    add bx, 8
+    add dx, 16
+    push bx
+    push dx
+    call GetTile
+    call IsTileSolid
+    jnc .pair_collisions
+
+    and dx, 0FFF0h
+    sub dx, 16
+    mov ah, dl
+    xor al, al
+    mov [si + 6], ax
+    mov word [si + 10], 0
+
+.pair_collisions:
+    call CheckEnemyVsEnemy
+
+.next_enemy:
+    add si, ENEMY_REC_SIZE
+    dec cx
+    jnz .enemy_loop
+
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+; Procedure: CheckEnemyVsEnemy
+; Purpose:   Handles sliding shell kills (+500) and walker-to-walker bouncing.
+CheckEnemyVsEnemy:
+    push ax
+    push bx
+    push cx
+    push dx
+    push di
+
+    mov di, si
+    add di, ENEMY_REC_SIZE
+
+.pair_loop:
+    cmp di, enemy_table + (MAX_ACTIVE_ENEMIES * ENEMY_REC_SIZE)
+    jge .done_pairs
+
+    cmp byte [di + 0], ETYPE_NONE
+    je .next_pair
+    cmp byte [di + 1], ESTATE_INACTIVE
+    je .next_pair
+    cmp byte [di + 1], ESTATE_FLAT
+    je .next_pair
+
+    mov ax, [si + 4]
+    mov al, ah
+    xor ah, ah
+    mov bx, [si + 6]
+    mov bl, bh
+    xor bh, bh
+
+    mov cx, [di + 4]
+    mov cl, ch
+    xor ch, ch
+    mov dx, [di + 6]
+    mov dl, dh
+    xor dh, dh
+
+    push 16
+    push 16
+    push dx
+    push cx
+    push 16
+    push 16
+    push bx
+    push ax
+    call CheckAABB
+    jnc .next_pair
+
+    cmp byte [si + 1], ESTATE_SHELL_SLIDE
+    jne .check_di_slide
+    mov byte [di + 0], ETYPE_NONE
+    push 500
+    call AddScore32
+    jmp .next_pair
+
+.check_di_slide:
+    cmp byte [di + 1], ESTATE_SHELL_SLIDE
+    jne .bounce_walkers
+    mov byte [si + 0], ETYPE_NONE
+    push 500
+    call AddScore32
+    jmp .done_pairs
+
+.bounce_walkers:
+    neg byte [si + 2]
+    neg word [si + 8]
+    neg byte [di + 2]
+    neg word [di + 8]
+
+.next_pair:
+    add di, ENEMY_REC_SIZE
+    jmp .pair_loop
+
+.done_pairs:
+    pop di
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+; Procedure: CheckAABB
+; Purpose:   Rectangle overlap check. Returns CF=1 on overlap.
+CheckAABB:
+    push bp
+    mov bp, sp
+    push ax
+
+    mov ax, [bp+12]
+    add ax, [bp+16]
+    cmp [bp+4], ax
+    jge .no_hit
+
+    mov ax, [bp+4]
+    add ax, [bp+8]
+    cmp ax, [bp+12]
+    jle .no_hit
+
+    mov ax, [bp+14]
+    add ax, [bp+18]
+    cmp [bp+6], ax
+    jge .no_hit
+
+    mov ax, [bp+6]
+    add ax, [bp+10]
+    cmp ax, [bp+14]
+    jle .no_hit
+
+    stc
+    jmp .exit_aabb
+.no_hit:
+    clc
+.exit_aabb:
+    pop ax
+    pop bp
+    ret 16
+
+; Procedure: ResolveMarioEnemies
+; Purpose:   Checks Mario hitbox against active enemies (stomps, kicks, damage).
+ResolveMarioEnemies:
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+
+    ; Decrement invulnerability timer if active
+    cmp byte [mario_invuln_timer], 0
+    je .prep_mario_box
+    dec byte [mario_invuln_timer]
+
+.prep_mario_box:
+    mov ax, [mario_world_x]
+    mov al, ah
+    xor ah, ah
+    add ax, 2                       ; Centered 12px hitbox X
+
+    mov bx, [mario_world_y]
+    mov bl, bh
+    xor bh, bh                      ; Hitbox Y
+
+    mov dx, MARIO_H_SMALL
+    cmp byte [mario_form], 1
+    jne .scan_enemies
+    mov dx, MARIO_H_SUPER
+
+.scan_enemies:
+    mov si, enemy_table
+    mov cx, MAX_ACTIVE_ENEMIES
+
+.loop_enemies:
+    cmp byte [si + 0], ETYPE_NONE
+    je .next_slot
+    cmp byte [si + 1], ESTATE_INACTIVE
+    je .next_slot
+    cmp byte [si + 1], ESTATE_FLAT
+    je .next_slot
+
+    push ax
+    push bx
+    mov ax, [si + 4]
+    mov al, ah
+    xor ah, ah                      ; Enemy X
+    mov bx, [si + 6]
+    mov bl, bh
+    xor bh, bh                      ; Enemy Y
+
+    mov di, sp
+    push 16
+    push 16
+    push bx
+    push ax
+    push dx
+    push 12
+    push word [di]
+    push word [di + 2]
+    call CheckAABB
+    pop bx
+    pop ax
+    jnc .next_slot
+
+    ; 1. Stationary shell kick
+    cmp byte [si + 1], ESTATE_SHELL_IDLE
+    je .kick_shell
+
+    ; 2. Stomp test (falling + prev feet <= enemy_y + 8)
+    cmp word [mario_vy], 0
+    jle .hurt_check
+
+    push ax
+    mov ax, [si + 6]
+    mov al, ah
+    xor ah, ah
+    add ax, 8
+    cmp [mario_prev_feet_y], ax
+    pop ax
+    jg .hurt_check
+
+    call HandleStomp
+    jmp .next_slot
+
+.kick_shell:
+    mov byte [si + 1], ESTATE_SHELL_SLIDE
+    mov byte [si + 3], SHELL_GRACE_TICKS
+
+    push ax
+    push bx
+    add ax, 6
+    mov bx, [si + 4]
+    mov bl, bh
+    xor bh, bh
+    add bx, 8
+    cmp ax, bx
+    pop bx
+    pop ax
+    jl .kick_right
+
+    mov byte [si + 2], DIR_LEFT
+    mov word [si + 8], -SHELL_SPEED
+    jmp .kick_pts
+.kick_right:
+    mov byte [si + 2], DIR_RIGHT
+    mov word [si + 8], SHELL_SPEED
+.kick_pts:
+    push 400
+    call AddScore32
+    jmp .next_slot
+
+.hurt_check:
+    cmp byte [mario_invuln_timer], 0
+    jg .next_slot
+
+    cmp byte [si + 1], ESTATE_SHELL_SLIDE
+    jne .do_damage
+    cmp byte [si + 3], 0
+    jg .next_slot
+
+.do_damage:
+    cmp byte [mario_hp], HP_SUPER
+    je .shrink_to_small
+
+    mov byte [mario_hp], 0
+    mov byte [mario_dead_flag], 1
+    jmp .done_enemies
+
+.shrink_to_small:
+    mov byte [mario_hp], HP_SMALL
+    mov byte [mario_form], 0
+    mov byte [mario_invuln_timer], INVULN_TIME_TICKS
+    add word [mario_world_y], 1000h ; Keep feet fixed (+16px)
+    jmp .done_enemies
+
+.next_slot:
+    mov dx, MARIO_H_SMALL
+    cmp byte [mario_form], 1
+    jne .inc_slot
+    mov dx, MARIO_H_SUPER
+.inc_slot:
+    add si, ENEMY_REC_SIZE
+    dec cx
+    jnz .loop_enemies
+
+.done_enemies:
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+; Procedure: HandleStomp
+; Purpose:   Flattens Goomba or turns Koopa into shell, bounces Mario, adds points.
+HandleStomp:
+    push ax
+    push bx
+
+    cmp byte [si + 0], ETYPE_GOOMBA
+    je .flatten_goomba
+
+    mov byte [si + 1], ESTATE_SHELL_IDLE
+    mov word [si + 8], 0
+    mov byte [si + 3], SHELL_GRACE_TICKS
+    jmp .bounce
+
+.flatten_goomba:
+    mov byte [si + 1], ESTATE_FLAT
+    mov word [si + 8], 0
+    mov byte [si + 3], FLAT_TIME_TICKS
+
+.bounce:
+    mov word [mario_vy], PHYS_STOMP_BOUNCE
+    cmp byte [key_states + KEY_SPACE], 1
+    jne .chain_score
+    mov word [mario_vy], PHYS_STOMP_HIGH
+
+.chain_score:
+    inc byte [mario_stomp_chain]
+    xor bh, bh
+    mov bl, [mario_stomp_chain]
+    cmp bl, 11
+    jge .extra_life
+
+    dec bl
+    shl bl, 1
+    mov ax, [stomp_points_table + bx]
+    push ax
+    call AddScore32
+    jmp .stomp_done
+
+.extra_life:
+    cmp byte [lives], MAX_LIVES
+    jge .stomp_done
+    inc byte [lives]
+
+.stomp_done:
+    pop bx
+    pop ax
+    ret
+
+; Procedure: DrawEnemies
+; Purpose:   Renders all visible active enemies into the off-screen buffer.
+DrawEnemies:
+    push ax
+    push bx
+    push cx
+    push si
+
+    mov si, enemy_table
+    mov cx, MAX_ACTIVE_ENEMIES
+
+.draw_loop:
+    cmp byte [si + 0], ETYPE_NONE
+    je .next_draw
+
+    ; Convert world_x to screen_x
+    mov ax, [si + 4]
+    mov al, ah
+    xor ah, ah
+    push ax
+    call WorldToScreenX             ; AX = screen_x, CF = 1 if culled
+    jc .next_draw
+
+    push ax                         ; Param 1: screen_x
+
+    mov ax, [si + 6]
+    mov al, ah
+    xor ah, ah
+    push ax                         ; Param 2: screen_y
+
+    ; Pick sprite bitmap based on type & state
+    cmp byte [si + 0], ETYPE_GOOMBA
+    jne .pick_koopa_spr
+    cmp byte [si + 1], ESTATE_FLAT
+    je .push_flat_spr
+    push spr_goomba_walk
+    jmp .pick_flags
+.push_flat_spr:
+    push spr_goomba_flat
+    jmp .pick_flags
+
+.pick_koopa_spr:
+    cmp byte [si + 1], ESTATE_WALKING
+    je .push_koopa_walk
+    push spr_koopa_shell
+    jmp .pick_flags
+.push_koopa_walk:
+    push spr_koopa_walk
+
+.pick_flags:
+    xor ax, ax
+    cmp byte [si + 2], DIR_RIGHT    ; Sprites face left by default; flip if moving right
+    jne .push_enemy_flags
+    or ax, SPR_FLAG_FLIP_H
+.push_enemy_flags:
+    push ax                         ; Param 4: flags
+    call DrawSprite
+
+.next_draw:
+    add si, ENEMY_REC_SIZE
+    dec cx
+    jnz .draw_loop
+
+    pop si
     pop cx
     pop bx
     pop ax
@@ -2735,3 +3401,28 @@ sec_leap_count      db  0           ; 5-second leap counter for 18.2 Hz precisio
 mario_facing_dir    db  0           ; 0 = Facing Right, 1 = Facing Left
 mario_jump_held     db  0           ; 1 = Jump button held from current takeoff
 mario_dead_flag     db  0           ; 1 = Pit death triggered (y >= 192)
+;Module 11: Enemy & Stomp Variables (Phase 4 - Step 2)
+mario_prev_feet_y   dw  0000h       ; Mario's feet Y from previous frame
+
+stomp_points_table:
+    dw 100, 200, 400, 500, 800, 1000, 2000, 4000, 5000, 8000
+
+enemy_table:
+    times (MAX_ACTIVE_ENEMIES * ENEMY_REC_SIZE) db 0
+
+; Initial level placement (4 Goombas + 2 Koopas on row 9 = Y 144 / 9000h)
+; Format: type, state, dir, timer, x_fp, y_fp, vx_fp, vy_fp
+initial_enemies_data:
+    db ETYPE_GOOMBA, ESTATE_INACTIVE, DIR_LEFT, 0
+    dw 0C00h, 9000h, 0, 0           ; Col 12 (X=192)
+    db ETYPE_GOOMBA, ESTATE_INACTIVE, DIR_LEFT, 0
+    dw 1200h, 9000h, 0, 0           ; Col 18 (X=288)
+    db ETYPE_GOOMBA, ESTATE_INACTIVE, DIR_LEFT, 0
+    dw 1B00h, 9000h, 0, 0           ; Col 27 (X=432)
+    db ETYPE_KOOPA,  ESTATE_INACTIVE, DIR_LEFT, 0
+    dw 2200h, 9000h, 0, 0           ; Col 34 (X=544)
+    db ETYPE_KOOPA,  ESTATE_INACTIVE, DIR_LEFT, 0
+    dw 2D00h, 9000h, 0, 0           ; Col 45 (X=720)
+    db ETYPE_GOOMBA, ESTATE_INACTIVE, DIR_LEFT, 0
+    dw 3000h, 9000h, 0, 0           ; Col 48 (X=768)
+    times (2 * ENEMY_REC_SIZE) db 0 ; 2 unused slots
