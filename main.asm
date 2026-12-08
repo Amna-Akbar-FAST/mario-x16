@@ -4,7 +4,6 @@
 ; Description:Video Mode 13h & Display Primitives 
 ; Target:NASM Assembler -> DOSBox (16-bit Real Mode)
 [org 0x100]    
-
 ;                        SYSTEM CONSTANTS & DEFINITIONS (EQU Statements)
 
 ;1.Display & Grid Constants 
@@ -77,14 +76,309 @@ INVULN_TIME_TICKS   equ 36          ; ~2 seconds invulnerability at 18.2 FPSF
 
 
 ; PROGRAM ENTRY POINT & CODE LOGIC
-start:
-    call SetupProgram
-    call MainLoop
-    call CleanExit                  ; Returns to DOS safely
+; PROGRAM ENTRY POINT & CODE LOGIC
+Start:
+    mov ax, cs
+    mov ds, ax
+    mov es, ax
 
-; Subroutine:SetupProgram
+    call SetupProgram               ; Mode 13h, FrameBuffer, INT 09h, INT 08h
+
+    ; Start on Title Screen
+    mov byte [game_state], STATE_TITLE
+    mov word [state_timer], 0
+    mov byte [title_menu_selection], 0
+
+GameMasterLoop:
+    call WaitNextFrame              ; Lock loop speed to hardware timer (18.2 FPS)
+    inc word [frame_counter]
+
+    ; Dispatch based on current game_state
+   ; Dispatch based on current game_state
+    mov al, [game_state]
+    cmp al, STATE_TITLE
+    jne .not_title
+    jmp .do_title
+.not_title:
+    cmp al, STATE_PLAYING
+    jne .not_playing
+    jmp .do_playing
+.not_playing:
+    cmp al, STATE_PAUSED
+    jne .not_paused
+    jmp .do_paused
+.not_paused:
+    cmp al, STATE_LIFE_LOST
+    jne .not_life_lost
+    jmp .do_life_lost
+.not_life_lost:
+    cmp al, STATE_FLAGPOLE
+    jne .not_flagpole
+    jmp .do_flagpole
+.not_flagpole:
+    cmp al, STATE_LEVEL_CLEAR
+    jne .not_level_clear
+    jmp .do_level_clear
+.not_level_clear:
+    cmp al, STATE_GAME_OVER
+    jne .not_game_over
+    jmp .do_game_over
+.not_game_over:
+    jmp GameMasterLoop
+
+; -------------------------------------------------------------------------
+; STATE 0: TITLE SCREEN (Menu Navigation + Start/Exit)
+; -------------------------------------------------------------------------
+.do_title:
+    ; Up/Down arrow selection between START GAME (0) and EXIT (1)
+    test byte [key_states + KEY_UP], 1
+    jz .title_check_down
+    mov byte [title_menu_selection], 0
+.title_check_down:
+    test byte [key_states + KEY_DOWN], 1
+    jz .title_check_esc
+    mov byte [title_menu_selection], 1
+.title_check_esc:
+    test byte [key_states + KEY_ESC], 1
+    jnz .exit_to_dos
+
+    call DrawTitleScreen
+
+    ; Wait for ENTER key (scan code 1Ch)
+    test byte [key_states + KEY_ENTER], 1
+    jz GameMasterLoop
+
+    ; If EXIT is selected, restore DOS vectors & exit cleanly
+    cmp byte [title_menu_selection], 1
+    je .exit_to_dos
+
+    ; Initialize a fresh New Game
+    call ResetFullGame
+    call ResetLevelAndMario
+    mov byte [game_state], STATE_PLAYING
+    jmp GameMasterLoop
+
+.exit_to_dos:
+    jmp CleanExit
+
+; -------------------------------------------------------------------------
+; STATE 1: ACTIVE GAMEPLAY
+; -------------------------------------------------------------------------
+.do_playing:
+    ; Check ESC to return to Title Screen
+    test byte [key_states + KEY_ESC], 1
+    jz .check_pause_key
+    mov byte [game_state], STATE_TITLE
+    jmp GameMasterLoop
+
+.check_pause_key:
+    ; Check Pause toggle ('P' key = scan code 19h)
+    test byte [key_states + KEY_P], 1
+    jz .clear_pause_debounce
+    cmp byte [pause_debounce], 1
+    je .run_gameplay
+    mov byte [pause_debounce], 1
+    mov byte [game_state], STATE_PAUSED
+    jmp GameMasterLoop
+
+.clear_pause_debounce:
+    mov byte [pause_debounce], 0
+
+.run_gameplay:
+    ; 1. Update Level Timer (18.2 Hz real-time clock)
+    call UpdateGameClock
+    cmp word [level_time], 0
+    jne .run_entities
+    mov byte [mario_dead_flag], 1
+
+.run_entities:
+    ; 2. Physics, Input & Block/Coin Collisions
+    call UpdateMarioPhysics
+    call CheckMapCoinCollect
+
+    ; 3. Camera, Enemies & Power-ups
+    call UpdateCamera
+    call UpdateEnemies
+    call ResolveMarioEnemies
+    call UpdateMushroom
+
+    ; 4. Check Flagpole Win Trigger (World X >= 896 / col 56)
+    mov ax, [mario_world_x]
+    shr ax, 8
+    cmp ax, 896
+    jb .check_death
+
+    ; Trigger Flagpole Sequence
+    mov byte [game_state], STATE_FLAGPOLE
+    mov word [state_timer], 0
+    mov word [mario_vx], 0
+    mov word [mario_vy], 0
+    jmp .render_playing
+
+.check_death:
+    ; Check if Mario died this frame (pit fall, timer=0, or enemy hit as small)
+    cmp byte [mario_dead_flag], 1
+    jne .render_playing
+
+    dec byte [lives]
+    mov byte [game_state], STATE_LIFE_LOST
+    mov word [state_timer], 36        ; ~2 seconds at 18.2 FPS
+    jmp GameMasterLoop
+
+.render_playing:
+    push COLOR_SKY
+    call ClearFrameBuffer
+    call DrawScrolledMap
+    call DrawMushroom
+    call DrawEnemies
+    call DrawMarioAnimated
+    call DrawHUD
+    call FlipFrameBuffer
+    jmp GameMasterLoop
+
+; -------------------------------------------------------------------------
+; STATE 2: PAUSED
+; -------------------------------------------------------------------------
+.do_paused:
+    ; Render frozen game world underneath pause overlay
+    push COLOR_SKY
+    call ClearFrameBuffer
+    call DrawScrolledMap
+    call DrawMushroom
+    call DrawEnemies
+    call DrawMarioAnimated
+    call DrawHUD
+    call DrawPauseOverlay             ; Calls FlipFrameBuffer internally
+
+    ; Check 'P' key to unpause
+    test byte [key_states + KEY_P], 1
+    jz .paused_clear_debounce
+    cmp byte [pause_debounce], 1
+    je GameMasterLoop
+    mov byte [pause_debounce], 1
+    mov byte [game_state], STATE_PLAYING
+    jmp GameMasterLoop
+
+.paused_clear_debounce:
+    mov byte [pause_debounce], 0
+    jmp GameMasterLoop
+
+; -------------------------------------------------------------------------
+; STATE 3: LIFE LOST ("WORLD 1-1 / LIVES LEFT")
+; -------------------------------------------------------------------------
+.do_life_lost:
+    call DrawLifeLostScreen
+
+    dec word [state_timer]
+    jnz GameMasterLoop
+
+    ; Timer expired: check remaining lives
+    cmp byte [lives], 0
+    je .trigger_game_over
+
+    ; Respawn at start of level
+    call ResetLevelAndMario
+    mov byte [game_state], STATE_PLAYING
+    jmp GameMasterLoop
+
+.trigger_game_over:
+    mov byte [game_state], STATE_GAME_OVER
+    mov word [state_timer], 72        ; ~4 seconds at 18.2 FPS
+    jmp GameMasterLoop
+
+; -------------------------------------------------------------------------
+; STATE 4: FLAGPOLE SLIDE & WALK TO CASTLE
+; -------------------------------------------------------------------------
+.do_flagpole:
+    ; Slide Mario down to ground Y = 144 (or 128 if Super Mario)
+    mov bx, 144
+    cmp byte [mario_form], 1
+    jne .fp_check_y
+    sub bx, 16
+.fp_check_y:
+    mov ax, [mario_world_y]
+    shr ax, 8
+    cmp ax, bx
+    jge .fp_walk_to_castle
+
+    ; Slide down 4 pixels per frame
+    add word [mario_world_y], 0400h
+    jmp .fp_render
+
+.fp_walk_to_castle:
+    ; Snap Y to ground and walk right toward end of level (X = 944)
+    shl bx, 8
+    mov [mario_world_y], bx
+    mov byte [mario_facing], 0
+    inc word [state_timer]
+
+    mov ax, [mario_world_x]
+    shr ax, 8
+    cmp ax, 944
+    jge .fp_finish
+
+    add word [mario_world_x], 0200h   ; Walk right 2 px/frame
+    jmp .fp_render
+
+.fp_finish:
+    ; Add remaining time bonus (level_time * 50) to score before Level Complete screen
+    mov ax, [level_time]
+    mov bx, 50
+    mul bx
+    mov [level_clear_bonus], ax
+    mov [level_clear_bonus + 2], dx
+    push ax
+    call AddScore
+
+    mov byte [game_state], STATE_LEVEL_CLEAR
+    mov word [state_timer], 90        ; ~5 seconds (or press ENTER)
+    jmp GameMasterLoop
+
+.fp_render:
+    push COLOR_SKY
+    call ClearFrameBuffer
+    call DrawScrolledMap
+    call DrawMarioAnimated
+    call DrawHUD
+    call FlipFrameBuffer
+    jmp GameMasterLoop
+
+; -------------------------------------------------------------------------
+; STATE 5: LEVEL COMPLETE & TIME BONUS TALLY
+; -------------------------------------------------------------------------
+.do_level_clear:
+    call DrawLevelCompleteScreen
+
+    ; Allow pressing ENTER (1Ch) to return immediately to Title Screen
+    test byte [key_states + KEY_ENTER], 1
+    jnz .lc_to_title
+
+    dec word [state_timer]
+    jnz GameMasterLoop
+
+.lc_to_title:
+    mov byte [game_state], STATE_TITLE
+    jmp GameMasterLoop
+
+; -------------------------------------------------------------------------
+; STATE 6: GAME OVER SCREEN
+; -------------------------------------------------------------------------
+.do_game_over:
+    call DrawGameOverScreen
+
+    ; Allow pressing ENTER (1Ch) to return immediately to Title Screen
+    test byte [key_states + KEY_ENTER], 1
+    jnz .go_to_title
+
+    dec word [state_timer]
+    jnz GameMasterLoop
+
+.go_to_title:
+    mov byte [game_state], STATE_TITLE
+    jmp GameMasterLoop
+
+; Subroutine: SetupProgram
 ; Purpose: Initializes system components, off-screen frame buffer, and interrupts.
-; Inputs: None | Outputs: None | Registers Preserved: ALL
 SetupProgram:
     call InitVideoMode13h           ; Switch to VGA Mode 13h (320x200)
     call InitFrameBuffer            ; Allocate off-screen render buffer
@@ -92,100 +386,8 @@ SetupProgram:
     call HookTimerISR               ; Hook INT 08h system timer handler
     ret
 
-;Subroutine: MainLoop
-;Purpose:    Runs playable Phase 4 physics, collision, camera, and double-buffered loop.
-;Inputs:     None | Outputs: None | Registers Preserved: ALL
-MainLoop:
-    push ax
-    push bx
-    push cx
-    push dx
-
-    
-    call ResetMap                   ; Copy original map into working map
-    call InitMarioPhysics           ; Place Mario at spawn (32, 144) with zero velocity
-    call InitLevelEnemies           ; Load initial Goombas & Koopas into enemy_table
-    mov word [level_time], START_TIME
-  
-
-main_game_loop:
-    call WaitNextFrame              ; Lock loop speed to hardware timer tick (18.2 FPS)
-    call UpdateGameClock            ; Decrement level_time every 1 real second
-    call ProcessGameControls        ; Read key_states flags (Talia's input mapper)
-
-    ; Exit test loop cleanly when ESC is pressed
-    cmp byte [key_states + KEY_ESC], 1
-    je main_loop_done
-
-    ; Run Module 9 & 10: 8.8 Fixed-Point Physics + Single-Axis Tile Collision
-    call UpdateMarioPhysics
-    call UpdateEnemies
-
-    call ResolveMarioEnemies
-
-    ; Respawn Mario at start if pit/enemy death triggered (mario_dead_flag == 1)
-    cmp byte [mario_dead_flag], 1
-    jne .skip_respawn
-    call ResetMap
-    call InitMarioPhysics
-    call InitLevelEnemies
-.skip_respawn:
-
-    ; Run Module 6: Update scrolling camera & invisible left/right level bounds
-    call UpdateCamera
-
-    ; Render Frame into off-screen buffer (Module 5)
-    push COLOR_SKY
-    call ClearFrameBuffer           ; Fill off-screen buffer with sky blue
-    call DrawScrolledMap            ; Render scrolled map into off-screen buffer
-
-    ; Draw black HUD strip at top of off-screen buffer
-    push 0
-    push 0
-    push SCREEN_WIDTH
-    push HUD_HEIGHT
-    push COLOR_BLACK
-    call FillRect
-
-    ; Draw Mario sprite at screen coordinates (world_x - camera_x, world_y)
-    mov ax, [mario_world_x]
-    mov al, ah
-    xor ah, ah                      ; AX = whole-pixel mario_world_x
-    sub ax, [camera_x]              ; AX = screen_x
-    push ax                         ; Param 1: screen_x
-
-    mov ax, [mario_world_y]
-    mov al, ah
-    xor ah, ah                      ; AX = whole-pixel mario_world_y
-    push ax                         ; Param 2: screen_y
-
-  push spr_mario_small_stand        ; Param 3: sprite bitmap address (Talia's Module 4 asset)
-
-    xor ax, ax
-    cmp byte [mario_facing_dir], 1  ; 1 = facing left -> set horizontal flip flag
-    jne .mario_flags_ready
-    or ax, SPR_FLAG_FLIP_H
-.mario_flags_ready:
-    cmp byte [mario_form], 1        ; 1 = Super Mario -> set tall 16x32 flag
-    jne .mario_push_flags
-    or ax, SPR_FLAG_TALL
-.mario_push_flags:
-    push ax                         ; Param 4: sprite flags
-    call DrawSprite
-    call DrawEnemies                ; Render Goombas, Koopas, and shells
-    call FlipFrameBuffer            ; Copy completed off-screen buffer to VGA 0A000h
-    jmp main_game_loop
-
-main_loop_done:
-    pop dx
-    pop cx
-    pop bx
-    pop ax
-    ret
-
 ; Subroutine: CleanExit
-; Purpose:    Safely restores vectors, text mode, and returns control to DOS.
-; Inputs:     None | Outputs: None | Registers Changed: None (Exits)
+; Purpose: Safely restores vectors, text mode, and returns control to DOS.
 CleanExit:
     call UnhookTimerISR             ; Restore original INT 08h vector BEFORE exit
     call UnhookKeyboardISR          ; Restore original INT 09h vector BEFORE exit
@@ -193,7 +395,6 @@ CleanExit:
     mov ah, 4Ch                     ; INT 21h, AH=4Ch: Terminate Program
     mov al, 00h                     ; Return Code 0 (Clean exit)
     int 21h
-
 ; ==============================================================================
 ; MODULE 2: VIDEO MODE 13h & DISPLAY PRIMITIVES
 ; Author: Talia
@@ -1642,7 +1843,27 @@ mario_invuln_timer db  0           ; Invulnerability tick counter
 mario_stomp_chain  db  0           ; Consecutive enemy stomp counter
 
 ;Game & Environment State 
-game_state  db  0           ; 0=Title, 1=Playing, 2=Paused, etc.
+; Game State Constants
+STATE_TITLE         equ 0
+STATE_PLAYING       equ 1
+STATE_PAUSED        equ 2
+STATE_LIFE_LOST     equ 3
+STATE_FLAGPOLE      equ 4
+STATE_LEVEL_CLEAR   equ 5
+STATE_GAME_OVER     equ 6
+
+; Additional State & Animation Variables
+game_state          db STATE_TITLE
+state_timer         dw 0
+pause_debounce      db 0
+mario_anim_frame    db 0
+mario_anim_timer    db 0
+mario_facing        db 0        ; 0 = Right, 1 = Left
+flagpole_y          dw 0        ; Current Y of sliding flag/Mario on pole
+level_clear_bonus   dd 0        ; Accumulated time bonus during tally
+frame_counter       dw 0
+mario_dead          db 0
+timer_subframes     db 0
 lives       db  START_LIVES ; Remaining lives
 coins       db  0           ; Accumulated coins (0-99)
 level_time  dw  START_TIME  ; Time remaining in seconds
@@ -2544,9 +2765,9 @@ UpdateMarioPhysics:
     jmp .commit_x_candidate
 
 .check_x_right_limit:
-    cmp ax, (LEVEL_WIDTH_PX - MARIO_HITBOX_W) << 8
+    cmp ax, ((LEVEL_WIDTH_PX - MARIO_HITBOX_W) << 8) & 0FFFFh
     jbe .commit_x_candidate
-    mov ax, (LEVEL_WIDTH_PX - MARIO_HITBOX_W) << 8
+    mov ax, ((LEVEL_WIDTH_PX - MARIO_HITBOX_W) << 8) & 0FFFFh
     mov word [mario_vx], 0
 
 .commit_x_candidate:
@@ -2694,7 +2915,7 @@ UpdateMarioPhysics:
 .check_ceiling:
     ; Moving upward: sample top_y (DX) at left_sample (BX) and right_sample (SI)
     cmp dx, 0
-    jl .physics_exit                ; Above top screen edge, allow arc
+    jl .physics_exit_near           ; Above top screen edge, allow arc
 
     call CheckPointSolid
     jc .resolve_ceiling
@@ -2703,7 +2924,7 @@ UpdateMarioPhysics:
     mov bx, si
     call CheckPointSolid
     pop bx
-    jnc .physics_exit
+    jnc .physics_exit_near
 
 .resolve_ceiling:
     ; Head-bump reaction: snap Mario's top edge below the hit tile and zero vy
@@ -2713,8 +2934,21 @@ UpdateMarioPhysics:
     xor al, al
     mov [mario_world_y], ax
     mov word [mario_vy], 0
-    jmp .physics_exit
 
+    ; Calculate block coordinates directly above center of Mario's head
+    mov ax, [mario_world_x]
+    shr ax, 8
+    add ax, 8                       ; Center X of Mario (world pixels)
+
+    mov bx, [mario_world_y]
+    shr bx, 8
+    dec bx                          ; 1 pixel above Mario's top edge
+
+    push ax                         ; Arg 1: World X
+    push bx                         ; Arg 2: World Y
+    call TriggerBlockAt             ; Breaks brick or bumps '?' block
+.physics_exit_near:
+    jmp .physics_exit
 .check_floor:
     ; Moving downward or standing: compute foot_y = top_y + height
     add dx, MARIO_H_SMALL
@@ -2756,6 +2990,123 @@ UpdateMarioPhysics:
 
 .physics_exit:
     pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+; -------------------------------------------------------------------------
+; DrawMarioAnimated: Selects sprite & flip/blink flags and draws Mario
+; -------------------------------------------------------------------------
+; -------------------------------------------------------------------------
+; DrawMarioAnimated: Selects sprite & flip/blink flags and draws Mario
+; -------------------------------------------------------------------------
+DrawMarioAnimated:
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+
+    ; Update facing direction from horizontal velocity
+    mov ax, [mario_vx]
+    cmp ax, 0
+    jg .face_right
+    jl .face_left
+    jmp .select_sprite
+.face_right:
+    mov byte [mario_facing], 0
+    jmp .select_sprite
+.face_left:
+    mov byte [mario_facing], 1
+
+.select_sprite:
+    ; Determine if Small or Super Mario
+    cmp byte [mario_form], 1
+    je .super_sprites
+
+    ; --- SMALL MARIO SPRITES ---
+    cmp byte [mario_on_ground], 0
+    je .small_jump
+    cmp word [mario_vx], 0
+    je .small_stand
+
+    ; Running animation toggle every 3 frames (at 18.2 FPS)
+    inc byte [mario_anim_timer]
+    cmp byte [mario_anim_timer], 3
+    jb .small_check_frame
+    mov byte [mario_anim_timer], 0
+    xor byte [mario_anim_frame], 1
+.small_check_frame:
+    cmp byte [mario_anim_frame], 0
+    je .small_stand
+    mov si, spr_mario_small_run
+    jmp .build_flags
+
+.small_stand:
+    mov si, spr_mario_small_stand
+    jmp .build_flags
+.small_jump:
+    mov si, spr_mario_small_jump
+    jmp .build_flags
+
+    ; --- SUPER MARIO SPRITES ---
+.super_sprites:
+    cmp byte [mario_on_ground], 0
+    je .super_jump
+    cmp word [mario_vx], 0
+    je .super_stand
+
+    inc byte [mario_anim_timer]
+    cmp byte [mario_anim_timer], 3
+    jb .super_check_frame
+    mov byte [mario_anim_timer], 0
+    xor byte [mario_anim_frame], 1
+.super_check_frame:
+    cmp byte [mario_anim_frame], 0
+    je .super_stand
+    mov si, spr_mario_super_run
+    jmp .build_flags
+
+.super_stand:
+    mov si, spr_mario_super_stand
+    jmp .build_flags
+.super_jump:
+    mov si, spr_mario_super_jump
+
+.build_flags:
+    xor cx, cx
+    cmp byte [mario_facing], 1
+    jne .check_tall
+    or cx, SPR_FLAG_FLIP_H
+
+.check_tall:
+    cmp byte [mario_form], 1
+    jne .check_invuln
+    or cx, SPR_FLAG_TALL
+
+.check_invuln:
+    cmp byte [mario_invuln_timer], 0
+    je .do_draw
+    or cx, SPR_FLAG_BLINK
+
+.do_draw:
+    ; Screen X = (mario_world_x >> 8) - camera_x
+    mov ax, [mario_world_x]
+    shr ax, 8
+    sub ax, [camera_x]
+
+    ; Screen Y = (mario_world_y >> 8)
+    mov bx, [mario_world_y]
+    shr bx, 8
+
+    push si
+    push ax
+    push bx
+    push cx
+    call DrawSprite
+
     pop si
     pop dx
     pop cx
@@ -2835,7 +3186,9 @@ UpdateEnemies:
 
 .enemy_loop:
     cmp byte [si + 0], ETYPE_NONE
-    je .next_enemy
+    jne .enemy_is_active
+    jmp .next_enemy
+.enemy_is_active:
 
     ; Whole-pixel World X
     mov ax, [si + 4]
@@ -2855,7 +3208,9 @@ UpdateEnemies:
     mov dx, [camera_x]
     add dx, SCREEN_WIDTH + TILE_SIZE
     cmp ax, dx
-    jg .next_enemy
+    jle .enemy_in_activation_range
+    jmp .next_enemy
+.enemy_in_activation_range:
 
     mov byte [si + 1], ESTATE_WALKING
     mov byte [si + 2], DIR_LEFT
@@ -2871,7 +3226,8 @@ UpdateEnemies:
     cmp byte [si + 1], ESTATE_FLAT
     jne .check_grace
     dec byte [si + 3]
-    jnz .next_enemy
+    jz .despawn_enemy
+    jmp .next_enemy
 .despawn_enemy:
     mov byte [si + 0], ETYPE_NONE
     jmp .next_enemy
@@ -2958,12 +3314,14 @@ UpdateEnemies:
     mov [si + 10], ax
     add [si + 6], ax                ; y_fp += vy_fp
 
-    mov dx, [si + 6]
+   mov dx, [si + 6]
     mov dl, dh
     xor dh, dh
     cmp dx, PIT_DEATH_Y
-    jge .despawn_enemy
+    jl .check_enemy_floor
+    jmp .despawn_enemy
 
+.check_enemy_floor:
     ; Floor check at (X + 8, Y + 16)
     mov bx, [si + 4]
     mov bl, bh
@@ -3152,11 +3510,20 @@ ResolveMarioEnemies:
 
 .loop_enemies:
     cmp byte [si + 0], ETYPE_NONE
-    je .next_slot
+    jne .check_not_none
+    jmp .next_slot
+
+.check_not_none:
     cmp byte [si + 1], ESTATE_INACTIVE
-    je .next_slot
+    jne .check_not_inactive
+    jmp .next_slot
+
+.check_not_inactive:
     cmp byte [si + 1], ESTATE_FLAT
-    je .next_slot
+    jne .check_not_flat
+    jmp .next_slot
+
+.check_not_flat:
 
     push ax
     push bx
@@ -3179,7 +3546,7 @@ ResolveMarioEnemies:
     call CheckAABB
     pop bx
     pop ax
-    jnc .next_slot
+    jnc .next_slot_near
 
     ; 1. Stationary shell kick
     cmp byte [si + 1], ESTATE_SHELL_IDLE
@@ -3230,12 +3597,16 @@ ResolveMarioEnemies:
 
 .hurt_check:
     cmp byte [mario_invuln_timer], 0
-    jg .next_slot
+    jg .next_slot_near
 
     cmp byte [si + 1], ESTATE_SHELL_SLIDE
     jne .do_damage
     cmp byte [si + 3], 0
-    jg .next_slot
+    jg .next_slot_near
+    jmp .do_damage
+
+.next_slot_near:
+    jmp .next_slot
 
 .do_damage:
     cmp byte [mario_hp], HP_SUPER
@@ -3565,13 +3936,13 @@ TriggerBlockAt:
     push dx
     push si
 
-    mov ax, [bp+6]                  ; AX = px
+mov ax, [bp+6]                  ; AX = px
     cmp ax, LEVEL_WIDTH_PX
-    jae .trigger_done
+    jae .trigger_done_near
 
     mov bx, [bp+4]                  ; BX = py
     cmp bx, 192
-    jae .trigger_done
+    jae .trigger_done_near
 
     ; Convert pixel coordinates to tile_col (AX) and tile_row (BX)
     shr ax, 4                       ; AX = tile_col (0..59)
@@ -3591,7 +3962,7 @@ TriggerBlockAt:
     cmp dl, TILE_BRICK
     jne .check_qblock_coin
     cmp byte [mario_form], 1        ; Only Super Mario (form = 1) breaks bricks
-    jne .trigger_done               ; Small Mario just bumps it (no points)
+    jne .trigger_done_near          ; Small Mario just bumps it (no points)
     mov byte [level_map_work + si], TILE_SKY
     push SCORE_BRICK                ; +50 points
     call AddScore
@@ -3605,6 +3976,9 @@ TriggerBlockAt:
     push SCORE_COIN                 ; +200 points
     call AddScore
     call AddCoin                    ; coins + 1
+    jmp .trigger_done
+
+.trigger_done_near:
     jmp .trigger_done
 
 .check_qblock_mush:
@@ -3791,8 +4165,9 @@ UpdateMushroom:
     push dx
 
     cmp byte [mush_active], 1
-    jne .mush_done
-
+    je .mush_is_active
+    jmp .mush_done_near
+.mush_is_active:
     ; 1. Horizontal movement + wall collision
     mov ax, [mush_world_x]
     add ax, [mush_vx]
@@ -3850,7 +4225,9 @@ UpdateMushroom:
     mov bl, bh
     xor bh, bh                      ; BX = mush_py
     cmp bx, 192
-    jae .mush_despawn
+    jb .mush_not_pit
+    jmp .mush_despawn
+.mush_not_pit:
 
     mov ax, [mush_world_x]
     mov al, ah
@@ -3859,7 +4236,9 @@ UpdateMushroom:
     sub cx, 32
     jl .mush_check_floor
     cmp ax, cx
-    jl .mush_despawn
+    jge .mush_not_left_of_camera
+    jmp .mush_despawn
+.mush_not_left_of_camera:
 
 .mush_check_floor:
     ; Check floor below mushroom feet (mush_py + 16) at left+3 and right-3
@@ -3887,8 +4266,11 @@ UpdateMushroom:
     and word [mush_world_y], 0F000h
     mov word [mush_vy], 0
 
+.mush_done_near:
+    jmp .mush_done
+
 .mush_check_mario:
-    ; 3. Rectangle-overlap test with Mario
+ ; 3. Rectangle-overlap test with Mario
     mov ax, [mush_world_x]
     mov al, ah
     xor ah, ah                      ; AX = mush_x
@@ -3908,19 +4290,19 @@ UpdateMushroom:
     add ax, 16
     cmp cx, ax
     pop ax
-    jge .mush_done
+    jge .mush_done_near
     push cx
     add cx, 16
     cmp cx, ax
     pop cx
-    jle .mush_done
+    jle .mush_done_near
 
     ; Vertical overlap: mario_y < mush_y + 16 && mario_y + mario_h > mush_y
     push bx
     add bx, 16
     cmp dx, bx
     pop bx
-    jge .mush_done
+    jge .mush_done_near
 
     mov ax, 16
     cmp byte [mario_form], 1
@@ -3929,8 +4311,7 @@ UpdateMushroom:
 .mush_vcheck:
     add dx, ax
     cmp dx, bx
-    jle .mush_done
-
+    jle .mush_done_near
     ; Overlap confirmed! Collect Mushroom (+1000 points)
     mov byte [mush_active], 0
     push SCORE_MUSHROOM
@@ -4024,13 +4405,14 @@ DrawGlyph8x8:
     push cx
     push dx
     push si
+    push di
 
     mov si, [bp+6]                  ; SI = glyph bitmap address
     mov dx, [bp+8]                  ; DX = current screen Y
-    xor cx, cx                      ; CX = row counter (0..7)
+    xor di, di                      ; DI = row counter (0..7)
 
 .glyph_row:
-    mov al, [si + cx]               ; AL = 8-bit row mask
+    lodsb
     mov ah, 80h                     ; Bitmask starting at leftmost pixel (bit 7)
     mov bx, [bp+10]                 ; BX = current screen X
 
@@ -4049,10 +4431,11 @@ DrawGlyph8x8:
     jnz .glyph_col
 
     inc dx
-    inc cx
-    cmp cx, 8
+    inc di
+    cmp di, 8
     jb .glyph_row
 
+    pop di
     pop si
     pop dx
     pop cx
@@ -4554,14 +4937,20 @@ DrawString8x8:
     xor ah, ah
     mov al, [si]                    ; AL = next ASCII character
     cmp al, 0                       ; Null terminator?
-    je .str_done
+    jne .str_not_done
+    jmp .str_done
+.str_not_done:
 
     cmp al, ' '                     ; Space character -> just advance X by 8
-    je .str_advance
+    jne .str_not_space
+    jmp .str_advance
+.str_not_space:
 
     ; Check digits '0'..'9'
     cmp al, '0'
-    jb .check_symbols
+    jae .check_digit_upper
+    jmp .check_symbols
+.check_digit_upper:
     cmp al, '9'
     ja .check_letters
     sub al, '0'
@@ -4573,75 +4962,80 @@ DrawString8x8:
     ; Lookup letter in hud_font_letters or ui_font_extra
     mov cx, hud_font_letters + (14 * 8) ; 'A'
     cmp al, 'A'
-    je .use_cx
+    je .use_cx_mid
     mov cx, ui_font_extra + (3 * 8)     ; 'B'
     cmp al, 'B'
-    je .use_cx
+    je .use_cx_mid
     mov cx, hud_font_letters + (1 * 8)  ; 'C'
     cmp al, 'C'
-    je .use_cx
+    je .use_cx_mid
     mov cx, hud_font_letters + (9 * 8)  ; 'D'
     cmp al, 'D'
-    je .use_cx
+    je .use_cx_mid
     mov cx, hud_font_letters + (4 * 8)  ; 'E'
     cmp al, 'E'
-    je .use_cx
+    je .use_cx_mid
     mov cx, ui_font_extra + (4 * 8)     ; 'F'
     cmp al, 'F'
-    je .use_cx
+    je .use_cx_mid
     mov cx, ui_font_extra + (2 * 8)     ; 'G'
     cmp al, 'G'
-    je .use_cx
-    mov cx, hud_font_letters + (13 * 8) ; 'H'
+    je .use_cx_mid
+ mov cx, hud_font_letters + (13 * 8) ; 'H'
     cmp al, 'H'
-    je .use_cx
+    je .use_cx_mid
+    jmp .check_letters_part2
+
+.use_cx_mid:
+    jmp .use_cx
+
+.check_letters_part2:
     mov cx, hud_font_letters + (5 * 8)  ; 'I'
     cmp al, 'I'
-    je .use_cx
+    je .use_cx_mid
     mov cx, ui_font_extra + (6 * 8)     ; 'K'
     cmp al, 'K'
-    je .use_cx
+    je .use_cx_mid
     mov cx, hud_font_letters + (8 * 8)  ; 'L'
     cmp al, 'L'
-    je .use_cx
+    je .use_cx_mid
     mov cx, hud_font_letters + (11 * 8) ; 'M'
     cmp al, 'M'
-    je .use_cx
+    je .use_cx_mid
     mov cx, hud_font_letters + (6 * 8)  ; 'N'
     cmp al, 'N'
-    je .use_cx
+    je .use_cx_mid
     mov cx, hud_font_letters + (2 * 8)  ; 'O'
     cmp al, 'O'
-    je .use_cx
+    je .use_cx_mid
     mov cx, ui_font_extra + (1 * 8)     ; 'P'
     cmp al, 'P'
-    je .use_cx
+    je .use_cx_mid
     mov cx, hud_font_letters + (3 * 8)  ; 'R'
     cmp al, 'R'
-    je .use_cx
+    je .use_cx_mid
     mov cx, hud_font_letters + (0 * 8)  ; 'S'
     cmp al, 'S'
-    je .use_cx
+    je .use_cx_mid
     mov cx, hud_font_letters + (10 * 8) ; 'T'
     cmp al, 'T'
-    je .use_cx
+    je .use_cx_mid
     mov cx, ui_font_extra + (0 * 8)     ; 'U'
     cmp al, 'U'
-    je .use_cx
+    je .use_cx_mid
     mov cx, hud_font_letters + (12 * 8) ; 'V'
     cmp al, 'V'
-    je .use_cx
+    je .use_cx_mid
     mov cx, hud_font_letters + (7 * 8)  ; 'W'
     cmp al, 'W'
-    je .use_cx
+    je .use_cx_mid
     mov cx, hud_font_letters + (15 * 8) ; 'X'
     cmp al, 'X'
-    je .use_cx
+    je .use_cx_mid
     mov cx, ui_font_extra + (5 * 8)     ; 'Y'
     cmp al, 'Y'
-    je .use_cx
+    je .use_cx_mid
     jmp .str_advance
-
 .check_symbols:
     mov cx, hud_font_letters + (16 * 8) ; '-'
     cmp al, '-'
@@ -5059,11 +5453,6 @@ DrawLevelCompleteScreen:
 
     push 164
     push 110
-    push str_x_mult + 1             ; Just use '+' via DrawGlyph8x8 below
-    pop ax                          ; Clean dummy push
-
-    push 164
-    push 110
     push ui_font_extra + (9 * 8)    ; '+' glyph
     push COLOR_HUD_TEXT
     call DrawGlyph8x8
@@ -5170,7 +5559,7 @@ DrawGameOverScreen:
     push ax
     call DrawDecimalPadded
 
-    ; "TIME:" + 3-digit time (x=172, y=106)
+   ; "TIME:" + 3-digit time (x=172, y=106)
     push 172
     push 106
     push str_go_time
@@ -5184,4 +5573,51 @@ DrawGameOverScreen:
     push word [level_time]
     call DrawDecimalPadded
 
-    ;
+    ; Footer prompt: "PRESS ENTER FOR TITLE" (x=76, y=144)
+    push 76
+    push 144
+    push str_press_enter_ttl
+    push COLOR_HUD_TEXT
+    call DrawString8x8
+
+    call FlipFrameBuffer
+    pop ax
+    ret
+
+; -------------------------------------------------------------------------
+; ResetFullGame: Resets score, coins, lives, and form for a brand-new game
+; -------------------------------------------------------------------------
+ResetFullGame:
+    mov word [score_low], 0
+    mov word [score_high], 0
+    mov byte [coins], 0
+    mov byte [lives], START_LIVES
+    mov byte [mario_form], 0
+    mov byte [mario_hp], HP_SMALL
+    ret
+
+; -------------------------------------------------------------------------
+; ResetLevelAndMario: Resets map, Mario position, camera, timer, and enemies
+; -------------------------------------------------------------------------
+ResetLevelAndMario:
+    ; Restore original level map
+    call ResetMap
+
+    ; Reset Mario state & coordinates (X = 32, Y = 144 or 128 if Super)
+    call InitMarioPhysics
+    mov byte [mario_facing], 0
+    mov byte [mario_invuln_timer], 0
+    mov byte [mario_anim_frame], 0
+    mov byte [mario_anim_timer], 0
+
+    ; Reset Timer
+    mov word [level_time], START_TIME
+    mov byte [sec_tick_accum], 0
+    mov byte [sec_leap_count], 0
+
+    ; Deactivate any active mushroom
+    mov byte [mush_active], 0
+
+    ; Re-initialize Enemies
+    call InitLevelEnemies
+    ret
