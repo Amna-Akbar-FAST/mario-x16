@@ -3426,3 +3426,1041 @@ initial_enemies_data:
     db ETYPE_GOOMBA, ESTATE_INACTIVE, DIR_LEFT, 0
     dw 3000h, 9000h, 0, 0           ; Col 48 (X=768)
     times (2 * ENEMY_REC_SIZE) db 0 ; 2 unused slots
+; ==============================================================================
+; MODULE 12 & MODULE 13: BLOCKS, POWER-UPS, SCORING & HUD
+; Author: Talia (Phase 4 - Step 3)
+; ==============================================================================
+
+; Scoring & Power-Up Constants
+SCORE_COIN          equ 200         ; Points for map coin or ?-block coin
+SCORE_BRICK         equ 50          ; Points for Super Mario breaking a brick
+SCORE_MUSHROOM      equ 1000        ; Points for collecting a Super Mushroom
+MAX_SCORE_LOW       equ 423Fh       ; Low word of 999,999 (000F423Fh)
+MAX_SCORE_HIGH      equ 000Fh       ; High word of 999,999 (000F423Fh)
+MUSHROOM_SPEED      equ 0100h       ; Mushroom horizontal speed (1.0 px/frame in 8.8)
+COLOR_HEART_EMPTY   equ 16h         ; Dark gray for empty health heart
+COLOR_HUD_GOLD      equ 2Ch         ; Gold/yellow for HUD labels
+
+; Active Mushroom Entity Data
+mush_active         db  0           ; 1 = Mushroom currently active in world, 0 = None
+mush_world_x        dw  0000h       ; World X in 8.8 fixed-point
+mush_world_y        dw  0000h       ; World Y in 8.8 fixed-point
+mush_vx             dw  0000h       ; Horizontal velocity in 8.8 fixed-point
+mush_vy             dw  0000h       ; Vertical velocity in 8.8 fixed-point
+
+; ------------------------------------------------------------------------------
+; Minimal 8x8 Bitmap Font for HUD (Digits 0-9 + Letters A,C,D,E,H,I,L,M,N,O,R,S,T,V,W,X,-)
+; Each character is 8 bytes (1 byte per row, MSB = leftmost pixel).
+; ------------------------------------------------------------------------------
+hud_font_digits:
+    ; '0'..'9' (indices 0..9)
+    db 3Ch,66h,6Eh,76h,66h,66h,3Ch,00h ; 0
+    db 18h,38h,18h,18h,18h,18h,7Eh,00h ; 1
+    db 3Ch,66h,06h,1Ch,30h,60h,7Eh,00h ; 2
+    db 3Ch,66h,06h,1Ch,06h,66h,3Ch,00h ; 3
+    db 0Ch,1Ch,3Ch,6Ch,7Eh,0Ch,0Ch,00h ; 4
+    db 7Eh,60h,7Ch,06h,06h,66h,3Ch,00h ; 5
+    db 3Ch,60h,7Ch,66h,66h,66h,3Ch,00h ; 6
+    db 7Eh,06h,0Ch,18h,30h,30h,30h,00h ; 7
+    db 3Ch,66h,66h,3Ch,66h,66h,3Ch,00h ; 8
+    db 3Ch,66h,66h,3Eh,06h,66h,3Ch,00h ; 9
+
+hud_font_letters:
+    db 3Ch,66h,60h,3Ch,06h,66h,3Ch,00h ; 0: 'S'
+    db 3Ch,66h,60h,60h,60h,66h,3Ch,00h ; 1: 'C'
+    db 3Ch,66h,66h,66h,66h,66h,3Ch,00h ; 2: 'O'
+    db 7Ch,66h,66h,7Ch,6Ch,66h,66h,00h ; 3: 'R'
+    db 7Eh,60h,60h,7Ch,60h,60h,7Eh,00h ; 4: 'E'
+    db 3Ch,18h,18h,18h,18h,18h,3Ch,00h ; 5: 'I'
+    db 66h,76h,7Eh,6Eh,66h,66h,66h,00h ; 6: 'N'
+    db 66h,66h,66h,66h,7Eh,7Eh,66h,00h ; 7: 'W'
+    db 60h,60h,60h,60h,60h,60h,7Eh,00h ; 8: 'L'
+    db 78h,6Ch,66h,66h,66h,6Ch,78h,00h ; 9: 'D'
+    db 7Eh,18h,18h,18h,18h,18h,18h,00h ; 10: 'T'
+    db 66h,7Eh,7Eh,66h,66h,66h,66h,00h ; 11: 'M'
+    db 66h,66h,66h,66h,66h,3Ch,18h,00h ; 12: 'V'
+    db 66h,66h,66h,7Eh,66h,66h,66h,00h ; 13: 'H'
+    db 18h,3Ch,66h,66h,7Eh,66h,66h,00h ; 14: 'A'
+    db 66h,66h,3Ch,18h,3Ch,66h,66h,00h ; 15: 'X'
+    db 00h,00h,00h,7Eh,00h,00h,00h,00h ; 16: '-'
+
+; ==============================================================================
+; SECTION A: SCORING & COIN MANAGEMENT (32-BIT ARITHMETIC)
+; ==============================================================================
+
+; Procedure: AddScore
+; Purpose:   Adds a 16-bit unsigned point value to the 32-bit score
+;            (score_high:score_low) using ADD/ADC and clamps at 999,999.
+; Inputs:    Stack parameter:
+;              [bp+4] = points (16-bit unsigned integer)
+; Outputs:   Updates [score_low] and [score_high]
+; Registers: Preserves ALL (cleans 2 bytes from stack)
+AddScore:
+    push bp
+    mov bp, sp
+    push ax
+
+    mov ax, [bp+4]                  ; AX = points to add
+    add [score_low], ax             ; Add to lower 16 bits
+    adc word [score_high], 0        ; Propagate carry into upper 16 bits
+
+    ; Clamp score to MAX_SCORE (000F:423Fh = 999,999)
+    cmp word [score_high], MAX_SCORE_HIGH
+    jb .score_ok
+    ja .clamp_score
+    cmp word [score_low], MAX_SCORE_LOW
+    jbe .score_ok
+
+.clamp_score:
+    mov word [score_high], MAX_SCORE_HIGH
+    mov word [score_low], MAX_SCORE_LOW
+
+.score_ok:
+    pop ax
+    pop bp
+    ret 2
+
+; Procedure: AddCoin
+; Purpose:   Increments coin counter by 1. When coins reach 100, resets coins
+;            to 0 and awards +1 extra life (clamped at MAX_LIVES = 99).
+; Inputs:    None
+; Outputs:   Updates [coins] and potentially [lives]
+; Registers: Preserves ALL
+AddCoin:
+    push ax
+
+    inc byte [coins]
+    cmp byte [coins], 100
+    jb .coin_done
+
+    ; 100 coins collected -> reset to 0 and grant 1-UP
+    mov byte [coins], 0
+    cmp byte [lives], MAX_LIVES
+    jae .coin_done
+    inc byte [lives]
+
+.coin_done:
+    pop ax
+    ret
+
+; ==============================================================================
+; SECTION B: INTERACTIVE BLOCKS & MAP COIN COLLECTION (MODULE 12)
+; ==============================================================================
+
+; Procedure: TriggerBlockAt
+; Purpose:   Called when Mario's head hits a solid tile from below at world
+;            pixel coordinates (px, py). Updates level_map_work and awards
+;            points, coins, or spawns a Mushroom per Section 5.9.
+; Inputs:    Stack parameters:
+;              [bp+6] = px (world X in whole pixels, horizontal center of head)
+;              [bp+4] = py (world Y in whole pixels, tile above head)
+; Outputs:   Modifies [level_map_work], score, coins, or spawns Mushroom
+; Registers: Preserves ALL (cleans 4 bytes from stack)
+TriggerBlockAt:
+    push bp
+    mov bp, sp
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+
+    mov ax, [bp+6]                  ; AX = px
+    cmp ax, LEVEL_WIDTH_PX
+    jae .trigger_done
+
+    mov bx, [bp+4]                  ; BX = py
+    cmp bx, 192
+    jae .trigger_done
+
+    ; Convert pixel coordinates to tile_col (AX) and tile_row (BX)
+    shr ax, 4                       ; AX = tile_col (0..59)
+    shr bx, 4                       ; BX = tile_row (0..11)
+
+    ; Compute map array offset: SI = (row * 60) + col
+    mov si, bx
+    shl si, 6                       ; row * 64
+    mov cx, bx
+    shl cx, 2                       ; row * 4
+    sub si, cx                      ; row * 60
+    add si, ax                      ; SI = offset in level_map_work
+
+    mov dl, [level_map_work + si]   ; DL = tile code at hit location
+
+    ; Case 1: Brick block (TILE_BRICK = 02h)
+    cmp dl, TILE_BRICK
+    jne .check_qblock_coin
+    cmp byte [mario_form], 1        ; Only Super Mario (form = 1) breaks bricks
+    jne .trigger_done               ; Small Mario just bumps it (no points)
+    mov byte [level_map_work + si], TILE_SKY
+    push SCORE_BRICK                ; +50 points
+    call AddScore
+    jmp .trigger_done
+
+.check_qblock_coin:
+    ; Case 2: '?' Block with Coin (TILE_QBLOCK_COIN = 03h)
+    cmp dl, TILE_QBLOCK_COIN
+    jne .check_qblock_mush
+    mov byte [level_map_work + si], TILE_EMPTY_BLOCK
+    push SCORE_COIN                 ; +200 points
+    call AddScore
+    call AddCoin                    ; coins + 1
+    jmp .trigger_done
+
+.check_qblock_mush:
+    ; Case 3: '?' Block with Mushroom (TILE_QBLOCK_MUSH = 04h)
+    cmp dl, TILE_QBLOCK_MUSH
+    jne .trigger_done
+    mov byte [level_map_work + si], TILE_EMPTY_BLOCK
+
+    ; Spawn Mushroom one tile above the hit block: world_x = col*16, world_y = (row-1)*16
+    shl ax, 4                       ; AX = block world_x
+    push ax
+    dec bx                          ; row - 1 (above block)
+    shl bx, 4                       ; BX = spawn world_y
+    push bx
+    call SpawnMushroom
+
+.trigger_done:
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    pop bp
+    ret 4
+
+; Procedure: CheckMapCoinCollect
+; Purpose:   Checks if Mario overlaps any non-solid TILE_COIN (0Bh) on the
+;            working map. Collects the coin (+200 pts, coins +1, tile -> sky).
+; Inputs:    Reads [mario_world_x], [mario_world_y], [mario_form]
+; Outputs:   Clears collected coin tiles in [level_map_work] and updates score
+; Registers: Preserves ALL
+CheckMapCoinCollect:
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+
+    ; Get Mario's whole-pixel bounding box
+    mov ax, [mario_world_x]
+    mov al, ah
+    xor ah, ah                      ; AX = left_x
+    add ax, 2                       ; Inner hitbox left (left_x + 2)
+
+    mov bx, [mario_world_y]
+    mov bl, bh
+    xor bh, bh                      ; BX = top_y
+
+    ; Determine height (16 for Small, 32 for Super)
+    mov dx, 15
+    cmp byte [mario_form], 1
+    jne .coin_sample_points
+    mov dx, 31
+
+.coin_sample_points:
+    ; Sample 4 corners of Mario's hitbox: (left, top), (right, top), (left, bottom), (right, bottom)
+    ; Point 1: (left_x + 2, top_y + 2)
+    push ax
+    mov cx, bx
+    add cx, 2
+    push cx
+    call .collect_if_coin
+
+    ; Point 2: (left_x + 13, top_y + 2)
+    mov cx, ax
+    add cx, 11
+    push cx
+    mov cx, bx
+    add cx, 2
+    push cx
+    call .collect_if_coin
+
+    ; Point 3: (left_x + 2, top_y + height - 2)
+    push ax
+    mov cx, bx
+    add cx, dx
+    sub cx, 2
+    push cx
+    call .collect_if_coin
+
+    ; Point 4: (left_x + 13, top_y + height - 2)
+    mov cx, ax
+    add cx, 11
+    push cx
+    mov cx, bx
+    add cx, dx
+    sub cx, 2
+    push cx
+    call .collect_if_coin
+
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+; Helper sub-routine for CheckMapCoinCollect: [bp+6]=px, [bp+4]=py
+.collect_if_coin:
+    push bp
+    mov bp, sp
+    push ax
+    push bx
+    push cx
+    push si
+
+    mov ax, [bp+6]
+    cmp ax, LEVEL_WIDTH_PX
+    jae .cic_exit
+    mov bx, [bp+4]
+    cmp bx, 192
+    jae .cic_exit
+
+    shr ax, 4                       ; col
+    shr bx, 4                       ; row
+
+    mov si, bx
+    shl si, 6
+    mov cx, bx
+    shl cx, 2
+    sub si, cx
+    add si, ax
+
+    cmp byte [level_map_work + si], TILE_COIN
+    jne .cic_exit
+
+    mov byte [level_map_work + si], TILE_SKY
+    push SCORE_COIN
+    call AddScore
+    call AddCoin
+
+.cic_exit:
+    pop si
+    pop cx
+    pop bx
+    pop ax
+    pop bp
+    ret 4
+
+; ==============================================================================
+; SECTION C: MUSHROOM POWER-UP ENTITY & TRANSFORMATION (MODULE 12)
+; ==============================================================================
+
+; Procedure: SpawnMushroom
+; Purpose:   Initializes the Mushroom power-up at world pixel coordinates (wx, wy)
+;            moving right at 1.0 px/frame.
+; Inputs:    Stack parameters:
+;              [bp+6] = wx (whole pixels)
+;              [bp+4] = wy (whole pixels)
+; Outputs:   Activates and positions Mushroom entity
+; Registers: Preserves ALL (cleans 4 bytes from stack)
+SpawnMushroom:
+    push bp
+    mov bp, sp
+    push ax
+
+    mov byte [mush_active], 1
+
+    mov ax, [bp+6]
+    shl ax, 8                       ; Convert whole pixels to 8.8 fixed-point
+    mov [mush_world_x], ax
+
+    mov ax, [bp+4]
+    shl ax, 8
+    mov [mush_world_y], ax
+
+    mov word [mush_vx], MUSHROOM_SPEED  ; Moves right (+1.0 px/frame)
+    mov word [mush_vy], 0000h
+
+    pop ax
+    pop bp
+    ret 4
+
+; Procedure: UpdateMushroom
+; Purpose:   Updates Mushroom horizontal movement, wall turning, gravity, floor
+;            collision, off-screen/pit removal, and Mario overlap power-up.
+; Inputs:    Reads/updates mushroom state and Mario state
+; Outputs:   Transforms Small Mario -> Super Mario (keeping feet fixed) on touch
+; Registers: Preserves ALL
+UpdateMushroom:
+    push ax
+    push bx
+    push cx
+    push dx
+
+    cmp byte [mush_active], 1
+    jne .mush_done
+
+    ; 1. Horizontal movement + wall collision
+    mov ax, [mush_world_x]
+    add ax, [mush_vx]
+    mov [mush_world_x], ax
+
+    ; Check horizontal wall tile collision
+    mov al, ah
+    xor ah, ah                      ; AX = mush_px
+    mov bx, [mush_world_y]
+    mov bl, bh
+    xor bh, bh                      ; BX = mush_py
+    add bx, 8                       ; Vertical midpoint of mushroom
+
+    cmp word [mush_vx], 0
+    jl .mush_check_left_wall
+
+    ; Moving right: check right edge (mush_px + 15)
+    mov cx, ax
+    add cx, 15
+    push cx
+    push bx
+    call GetTile
+    call IsSolidTile
+    jnc .mush_vertical
+    ; Hit right wall: snap to tile edge and reverse velocity
+    and word [mush_world_x], 0F000h
+    neg word [mush_vx]
+    jmp .mush_vertical
+
+.mush_check_left_wall:
+    ; Moving left: check left edge (mush_px)
+    push ax
+    push bx
+    call GetTile
+    call IsSolidTile
+    jnc .mush_vertical
+    ; Hit left wall: snap right and reverse velocity
+    add word [mush_world_x], 1000h
+    and word [mush_world_x], 0F000h
+    neg word [mush_vx]
+
+.mush_vertical:
+    ; 2. Apply gravity and move vertically
+    mov ax, [mush_vy]
+    add ax, PHYS_GRAVITY
+    cmp ax, PHYS_MAX_FALL
+    jle .mush_apply_vy
+    mov ax, PHYS_MAX_FALL
+.mush_apply_vy:
+    mov [mush_vy], ax
+    add [mush_world_y], ax
+
+    ; Check pit fall (y >= 192) or left off-screen (mush_px < camera_x - 32)
+    mov bx, [mush_world_y]
+    mov bl, bh
+    xor bh, bh                      ; BX = mush_py
+    cmp bx, 192
+    jae .mush_despawn
+
+    mov ax, [mush_world_x]
+    mov al, ah
+    xor ah, ah                      ; AX = mush_px
+    mov cx, [camera_x]
+    sub cx, 32
+    jl .mush_check_floor
+    cmp ax, cx
+    jl .mush_despawn
+
+.mush_check_floor:
+    ; Check floor below mushroom feet (mush_py + 16) at left+3 and right-3
+    mov dx, bx
+    add dx, 16                      ; Feet Y
+
+    mov cx, ax
+    add cx, 3
+    push cx
+    push dx
+    call GetTile
+    call IsSolidTile
+    jc .mush_landed
+
+    mov cx, ax
+    add cx, 12
+    push cx
+    push dx
+    call GetTile
+    call IsSolidTile
+    jnc .mush_check_mario
+
+.mush_landed:
+    ; Snap mushroom to top of solid tile
+    and word [mush_world_y], 0F000h
+    mov word [mush_vy], 0
+
+.mush_check_mario:
+    ; 3. Rectangle-overlap test with Mario
+    mov ax, [mush_world_x]
+    mov al, ah
+    xor ah, ah                      ; AX = mush_x
+    mov bx, [mush_world_y]
+    mov bl, bh
+    xor bh, bh                      ; BX = mush_y
+
+    mov cx, [mario_world_x]
+    mov cl, ch
+    xor ch, ch                      ; CX = mario_x
+    mov dx, [mario_world_y]
+    mov dl, dh
+    xor dh, dh                      ; DX = mario_y
+
+    ; Horizontal overlap: mario_x < mush_x + 16 && mario_x + 16 > mush_x
+    push ax
+    add ax, 16
+    cmp cx, ax
+    pop ax
+    jge .mush_done
+    push cx
+    add cx, 16
+    cmp cx, ax
+    pop cx
+    jle .mush_done
+
+    ; Vertical overlap: mario_y < mush_y + 16 && mario_y + mario_h > mush_y
+    push bx
+    add bx, 16
+    cmp dx, bx
+    pop bx
+    jge .mush_done
+
+    mov ax, 16
+    cmp byte [mario_form], 1
+    jne .mush_vcheck
+    mov ax, 32
+.mush_vcheck:
+    add dx, ax
+    cmp dx, bx
+    jle .mush_done
+
+    ; Overlap confirmed! Collect Mushroom (+1000 points)
+    mov byte [mush_active], 0
+    push SCORE_MUSHROOM
+    call AddScore
+
+    ; Transform Small Mario (HP=1) -> Super Mario (HP=2), keeping feet fixed
+    cmp byte [mario_form], 0
+    jne .mush_done
+    mov byte [mario_form], 1
+    mov byte [mario_hp], HP_SUPER
+    sub word [mario_world_y], 1000h ; Shift y_top up by 16 pixels (16 << 8) so feet stay fixed
+    jmp .mush_done
+
+.mush_despawn:
+    mov byte [mush_active], 0
+
+.mush_done:
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+; Procedure: DrawMushroom
+; Purpose:   Draws the active Mushroom sprite if visible within screen bounds.
+; Inputs:    Reads [mush_active], [mush_world_x], [mush_world_y]
+; Outputs:   Calls DrawSprite into [render_target_seg]
+; Registers: Preserves ALL
+DrawMushroom:
+    push ax
+    push bx
+
+    cmp byte [mush_active], 1
+    jne .drawmush_done
+
+    mov ax, [mush_world_x]
+    mov al, ah
+    xor ah, ah
+    push ax
+    call WorldToScreenX             ; AX = signed screen_x, CF=1 if culled
+    jc .drawmush_done
+
+    push ax                         ; Param 1: screen_x
+    mov bx, [mush_world_y]
+    mov bl, bh
+    xor bh, bh
+    push bx                         ; Param 2: screen_y
+    push spr_mushroom               ; Param 3: bitmap address
+    push 0                          ; Param 4: flags (16x16, normal)
+    call DrawSprite
+
+.drawmush_done:
+    pop bx
+    pop ax
+    ret
+
+; Helper Procedure: IsSolidTile
+; Purpose:   Sets CF=1 if tile code in AL is solid (01h..0Ah), CF=0 otherwise.
+; Inputs:    AL = tile code
+; Outputs:   CF = 1 (solid) or 0 (non-solid)
+; Registers: Preserves ALL except FLAGS
+IsSolidTile:
+    cmp al, TILE_GROUND
+    jb .not_solid
+    cmp al, TILE_STAIR
+    ja .not_solid
+    stc
+    ret
+.not_solid:
+    clc
+    ret
+
+; ==============================================================================
+; SECTION D: HEADS-UP DISPLAY (HUD) RENDERING (MODULE 13)
+; ==============================================================================
+
+; Procedure: DrawGlyph8x8
+; Purpose:   Renders an 8x8 monochrome bitmap glyph at (x, y) in the given color.
+; Inputs:    Stack parameters:
+;              [bp+10] = x
+;              [bp+8]  = y
+;              [bp+6]  = glyph bitmap offset (8 bytes)
+;              [bp+4]  = color
+; Outputs:   Draws glyph pixels into [render_target_seg]
+; Registers: Preserves ALL (cleans 8 bytes from stack)
+DrawGlyph8x8:
+    push bp
+    mov bp, sp
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+
+    mov si, [bp+6]                  ; SI = glyph bitmap address
+    mov dx, [bp+8]                  ; DX = current screen Y
+    xor cx, cx                      ; CX = row counter (0..7)
+
+.glyph_row:
+    mov al, [si + cx]               ; AL = 8-bit row mask
+    mov ah, 80h                     ; Bitmask starting at leftmost pixel (bit 7)
+    mov bx, [bp+10]                 ; BX = current screen X
+
+.glyph_col:
+    test al, ah
+    jz .glyph_next_bit
+
+    push bx                         ; x
+    push dx                         ; y
+    push word [bp+4]                ; color
+    call PutPixel
+
+.glyph_next_bit:
+    inc bx
+    shr ah, 1
+    jnz .glyph_col
+
+    inc dx
+    inc cx
+    cmp cx, 8
+    jb .glyph_row
+
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    pop bp
+    ret 8
+
+; Procedure: DrawDecimalPadded
+; Purpose:   Converts a 32-bit unsigned integer (DX:AX) into decimal digits via
+;            repeated division by 10, pushing remainders onto the stack and
+;            popping them in reverse order with leading-zero padding.
+; Inputs:    Stack parameters:
+;              [bp+12] = x (starting screen X)
+;              [bp+10] = y (screen Y)
+;              [bp+8]  = num_digits (e.g., 6 for Score, 3 for Time, 2 for Coins)
+;              [bp+6]  = value_high (upper 16 bits)
+;              [bp+4]  = value_low (lower 16 bits)
+; Outputs:   Renders zero-padded decimal digits in white (COLOR_HUD_TEXT)
+; Registers: Preserves ALL (cleans 10 bytes from stack)
+DrawDecimalPadded:
+    push bp
+    mov bp, sp
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+
+    mov ax, [bp+4]                  ; AX = low word
+    mov dx, [bp+6]                  ; DX = high word
+    mov cx, [bp+8]                  ; CX = digit count
+    mov bx, 10                      ; Divisor = 10
+    xor di, di                      ; DI = pushed digit counter
+
+.div_loop:
+    ; 32-bit unsigned division (DX:AX) / 10 -> quotient in DX:AX, remainder in SI
+    push ax                         ; Save low word
+    mov ax, dx
+    xor dx, dx
+    div bx                          ; AX = high_quot, DX = high_rem
+    mov si, ax                      ; SI = high_quot
+    pop ax                          ; Restore low word (DX still holds high_rem!)
+    div bx                          ; AX = low_quot, DX = final remainder (0..9)
+    push dx                         ; Push remainder digit onto stack
+    mov dx, si                      ; DX:AX = full 32-bit quotient
+    inc di
+    cmp di, cx
+    jb .div_loop
+
+    ; Pop digits in reverse order and draw left-to-right
+    mov bx, [bp+12]                 ; BX = current X
+
+.pop_draw_loop:
+    pop ax                          ; AX = digit (0..9)
+    shl ax, 3                       ; Offset = digit * 8 bytes
+    add ax, hud_font_digits
+
+    push bx                         ; x
+    push word [bp+10]               ; y
+    push ax                         ; glyph address
+    push COLOR_HUD_TEXT             ; white
+    call DrawGlyph8x8
+
+    add bx, 8                       ; Advance 8 pixels per character
+    dec di
+    jnz .pop_draw_loop
+
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    pop bp
+    ret 10
+
+; Procedure: DrawHUDHeart
+; Purpose:   Draws an 8x8 heart icon at (x, y) in red (filled) or dark gray (empty).
+; Inputs:    Stack parameters:
+;              [bp+8] = x
+;              [bp+6] = y
+;              [bp+4] = color (COLOR_HEART or COLOR_HEART_EMPTY)
+; Outputs:   Draws heart icon into [render_target_seg]
+; Registers: Preserves ALL (cleans 6 bytes from stack)
+DrawHUDHeart:
+    push bp
+    mov bp, sp
+    push ax
+    push bx
+
+    mov ax, [bp+8]                  ; x
+    mov bx, [bp+6]                  ; y
+
+    ; Top two lobes: (x+1, y, 2x2) and (x+4, y, 2x2)
+    inc ax
+    push ax
+    push bx
+    push 2
+    push 2
+    push word [bp+4]
+    call FillRect
+
+    add ax, 3
+    push ax
+    push bx
+    push 2
+    push 2
+    push word [bp+4]
+    call FillRect
+
+    ; Middle wide body: (x, y+2, 7x2)
+    mov ax, [bp+8]
+    add bx, 2
+    push ax
+    push bx
+    push 7
+    push 2
+    push word [bp+4]
+    call FillRect
+
+    ; Lower taper: (x+1, y+4, 5x1), (x+2, y+5, 3x1), (x+3, y+6, 1x1)
+    inc ax
+    add bx, 2
+    push ax
+    push bx
+    push 5
+    push 1
+    push word [bp+4]
+    call FillRect
+
+    inc ax
+    inc bx
+    push ax
+    push bx
+    push 3
+    push 1
+    push word [bp+4]
+    call FillRect
+
+    inc ax
+    inc bx
+    push ax
+    push bx
+    push 1
+    push 1
+    push word [bp+4]
+    call FillRect
+
+    pop bx
+    pop ax
+    pop bp
+    ret 6
+
+; Procedure: DrawHUD
+; Purpose:   Renders the complete top 16-pixel HUD strip (row 0, y=0..15):
+;            SCORE (6 digits), COINS (x00), WORLD (1-1), TIME (3 digits),
+;            LIVES (x3), and HEALTH (2 heart icons) per Section 5.14.
+; Inputs:    Reads [score_high], [score_low], [coins], [level_time], [lives], [mario_hp]
+; Outputs:   Draws HUD bar into [render_target_seg]
+; Registers: Preserves ALL
+DrawHUD:
+    push ax
+
+    ; 1. Clear top 16-pixel HUD strip to solid black
+    push 0
+    push 0
+    push SCREEN_WIDTH
+    push HUD_HEIGHT
+    push COLOR_BLACK
+    call FillRect
+
+    ; --------------------------------------------------------------------------
+    ; Column 1 (x = 8): "SCORE" + 6-digit zero-padded score
+    ; --------------------------------------------------------------------------
+    push 8
+    push 0
+    push hud_font_letters + (0 * 8) ; 'S'
+    push COLOR_HUD_GOLD
+    call DrawGlyph8x8
+    push 16
+    push 0
+    push hud_font_letters + (1 * 8) ; 'C'
+    push COLOR_HUD_GOLD
+    call DrawGlyph8x8
+    push 24
+    push 0
+    push hud_font_letters + (2 * 8) ; 'O'
+    push COLOR_HUD_GOLD
+    call DrawGlyph8x8
+    push 32
+    push 0
+    push hud_font_letters + (3 * 8) ; 'R'
+    push COLOR_HUD_GOLD
+    call DrawGlyph8x8
+    push 40
+    push 0
+    push hud_font_letters + (4 * 8) ; 'E'
+    push COLOR_HUD_GOLD
+    call DrawGlyph8x8
+
+    push 8                          ; x = 8
+    push 8                          ; y = 8
+    push 6                          ; 6 digits
+    push word [score_high]
+    push word [score_low]
+    call DrawDecimalPadded
+
+    ; --------------------------------------------------------------------------
+    ; Column 2 (x = 72): "COINS" + "x" + 2-digit coin count
+    ; --------------------------------------------------------------------------
+    push 72
+    push 0
+    push hud_font_letters + (1 * 8) ; 'C'
+    push COLOR_HUD_GOLD
+    call DrawGlyph8x8
+    push 80
+    push 0
+    push hud_font_letters + (2 * 8) ; 'O'
+    push COLOR_HUD_GOLD
+    call DrawGlyph8x8
+    push 88
+    push 0
+    push hud_font_letters + (5 * 8) ; 'I'
+    push COLOR_HUD_GOLD
+    call DrawGlyph8x8
+    push 96
+    push 0
+    push hud_font_letters + (6 * 8) ; 'N'
+    push COLOR_HUD_GOLD
+    call DrawGlyph8x8
+    push 104
+    push 0
+    push hud_font_letters + (0 * 8) ; 'S'
+    push COLOR_HUD_GOLD
+    call DrawGlyph8x8
+
+    push 76
+    push 8
+    push hud_font_letters + (15 * 8); 'X'
+    push COLOR_COIN
+    call DrawGlyph8x8
+
+    xor ah, ah
+    mov al, [coins]
+    push 84                         ; x = 84
+    push 8                          ; y = 8
+    push 2                          ; 2 digits
+    push 0                          ; high = 0
+    push ax                         ; low = coins
+    call DrawDecimalPadded
+
+    ; --------------------------------------------------------------------------
+    ; Column 3 (x = 128): "WORLD" + "1-1"
+    ; --------------------------------------------------------------------------
+    push 128
+    push 0
+    push hud_font_letters + (7 * 8) ; 'W'
+    push COLOR_HUD_GOLD
+    call DrawGlyph8x8
+    push 136
+    push 0
+    push hud_font_letters + (2 * 8) ; 'O'
+    push COLOR_HUD_GOLD
+    call DrawGlyph8x8
+    push 144
+    push 0
+    push hud_font_letters + (3 * 8) ; 'R'
+    push COLOR_HUD_GOLD
+    call DrawGlyph8x8
+    push 152
+    push 0
+    push hud_font_letters + (8 * 8) ; 'L'
+    push COLOR_HUD_GOLD
+    call DrawGlyph8x8
+    push 160
+    push 0
+    push hud_font_letters + (9 * 8) ; 'D'
+    push COLOR_HUD_GOLD
+    call DrawGlyph8x8
+
+    push 136
+    push 8
+    push hud_font_digits + (1 * 8)  ; '1'
+    push COLOR_HUD_TEXT
+    call DrawGlyph8x8
+    push 144
+    push 8
+    push hud_font_letters + (16 * 8); '-'
+    push COLOR_HUD_TEXT
+    call DrawGlyph8x8
+    push 152
+    push 8
+    push hud_font_digits + (1 * 8)  ; '1'
+    push COLOR_HUD_TEXT
+    call DrawGlyph8x8
+
+    ; --------------------------------------------------------------------------
+    ; Column 4 (x = 184): "TIME" + 3-digit countdown timer
+    ; --------------------------------------------------------------------------
+    push 184
+    push 0
+    push hud_font_letters + (10 * 8); 'T'
+    push COLOR_HUD_GOLD
+    call DrawGlyph8x8
+    push 192
+    push 0
+    push hud_font_letters + (5 * 8) ; 'I'
+    push COLOR_HUD_GOLD
+    call DrawGlyph8x8
+    push 200
+    push 0
+    push hud_font_letters + (11 * 8); 'M'
+    push COLOR_HUD_GOLD
+    call DrawGlyph8x8
+    push 208
+    push 0
+    push hud_font_letters + (4 * 8) ; 'E'
+    push COLOR_HUD_GOLD
+    call DrawGlyph8x8
+
+    push 188                        ; x = 188
+    push 8                          ; y = 8
+    push 3                          ; 3 digits
+    push 0                          ; high = 0
+    push word [level_time]          ; low = level_time (0..300)
+    call DrawDecimalPadded
+
+    ; --------------------------------------------------------------------------
+    ; Column 5 (x = 228): "LIVES" + "x" + 1-digit lives
+    ; --------------------------------------------------------------------------
+    push 228
+    push 0
+    push hud_font_letters + (8 * 8) ; 'L'
+    push COLOR_HUD_GOLD
+    call DrawGlyph8x8
+    push 236
+    push 0
+    push hud_font_letters + (5 * 8) ; 'I'
+    push COLOR_HUD_GOLD
+    call DrawGlyph8x8
+    push 244
+    push 0
+    push hud_font_letters + (12 * 8); 'V'
+    push COLOR_HUD_GOLD
+    call DrawGlyph8x8
+    push 252
+    push 0
+    push hud_font_letters + (4 * 8) ; 'E'
+    push COLOR_HUD_GOLD
+    call DrawGlyph8x8
+    push 260
+    push 0
+    push hud_font_letters + (0 * 8) ; 'S'
+    push COLOR_HUD_GOLD
+    call DrawGlyph8x8
+
+    push 236
+    push 8
+    push hud_font_letters + (15 * 8); 'X'
+    push COLOR_HUD_TEXT
+    call DrawGlyph8x8
+
+    xor ah, ah
+    mov al, [lives]
+    push 244                        ; x = 244
+    push 8                          ; y = 8
+    push 2                          ; 2 digits
+    push 0
+    push ax
+    call DrawDecimalPadded
+
+    ; --------------------------------------------------------------------------
+    ; Column 6 (x = 276): "HP" + Two Heart Icons (Red = Filled, Gray = Empty)
+    ; --------------------------------------------------------------------------
+    push 284
+    push 0
+    push hud_font_letters + (13 * 8); 'H'
+    push COLOR_HUD_GOLD
+    call DrawGlyph8x8
+    push 292
+    push 0
+    push hud_font_letters + (14 * 8); 'A'
+    push COLOR_HUD_GOLD
+    call DrawGlyph8x8
+
+    ; Heart 1 (filled red if mario_hp >= 1)
+    mov ax, COLOR_HEART_EMPTY
+    cmp byte [mario_hp], 1
+    jb .draw_h1
+    mov ax, COLOR_HEART
+.draw_h1:
+    push 282
+    push 8
+    push ax
+    call DrawHUDHeart
+
+    ; Heart 2 (filled red if mario_hp >= 2)
+    mov ax, COLOR_HEART_EMPTY
+    cmp byte [mario_hp], 2
+    jb .draw_h2
+    mov ax, COLOR_HEART
+.draw_h2:
+    push 294
+    push 8
+    push ax
+    call DrawHUDHeart
+
+    pop ax
+    ret
