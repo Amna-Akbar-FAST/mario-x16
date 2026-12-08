@@ -4464,3 +4464,724 @@ DrawHUD:
 
     pop ax
     ret
+
+; ==============================================================================
+; MODULE 14 (PART A): MENUS, OVERLAYS & SCREEN LAYOUTS
+; Author: Talia (Phase 5 - Step 1)
+; ==============================================================================
+
+; UI Color Constants
+COLOR_UI_DARK_BG    equ 01h         ; Deep navy/blue background for Level Complete
+COLOR_UI_GOLD       equ 2Ch         ; Gold/yellow highlight & borders
+COLOR_UI_RED        equ 28h         ; Mario red for Title & Game Over
+COLOR_UI_GREEN      equ 0Ah         ; Bright green for prompt text
+
+; Title Screen Menu Selection State (0 = START GAME, 1 = EXIT)
+title_menu_selection db 0
+
+; ------------------------------------------------------------------------------
+; Extended 8x8 Bitmap Font Glyphs (Letters & Symbols not in hud_font_letters)
+; ------------------------------------------------------------------------------
+ui_font_extra:
+    db 66h,66h,66h,66h,66h,66h,3Ch,00h ; 0: 'U'
+    db 7Ch,66h,66h,7Ch,60h,60h,60h,00h ; 1: 'P'
+    db 3Ch,66h,60h,6Eh,66h,66h,3Eh,00h ; 2: 'G'
+    db 7Ch,66h,66h,7Ch,66h,66h,7Ch,00h ; 3: 'B'
+    db 7Eh,60h,60h,7Ch,60h,60h,60h,00h ; 4: 'F'
+    db 66h,66h,3Ch,18h,18h,18h,18h,00h ; 5: 'Y'
+    db 66h,6Ch,78h,70h,78h,6Ch,66h,00h ; 6: 'K'
+    db 18h,18h,18h,18h,18h,00h,18h,00h ; 7: '!'
+    db 00h,18h,18h,00h,18h,18h,00h,00h ; 8: ':'
+    db 00h,18h,18h,7Eh,18h,18h,00h,00h ; 9: '+'
+    db 00h,00h,7Eh,00h,7Eh,00h,00h,00h ; 10: '='
+    db 30h,18h,0Ch,06h,0Ch,18h,30h,00h ; 11: '>'
+    db 18h,18h,18h,18h,18h,18h,18h,00h ; 12: '|'
+
+; Null-Terminated UI Text Strings
+str_title_super     db 'SUPER MARIO', 0
+str_title_engine    db 'ENGINE', 0
+str_menu_start      db 'START GAME', 0
+str_menu_exit       db 'EXIT', 0
+str_menu_cursor     db '>', 0
+str_team_credits    db 'AMNA | TALIA | RAYYAN', 0
+
+str_paused_hdr      db 'PAUSED', 0
+str_paused_sub      db 'PRESS P TO RESUME', 0
+
+str_world_1_1       db 'WORLD 1-1', 0
+str_lives_left      db 'LIVES LEFT', 0
+str_x_mult          db 'X', 0
+
+str_lvl_complete    db 'LEVEL COMPLETE!', 0
+str_lbl_score       db 'SCORE', 0
+str_lbl_coins       db 'COINS', 0
+str_lbl_time_left   db 'TIME LEFT', 0
+str_lbl_time_bonus  db 'TIME BONUS', 0
+str_lbl_final_score db 'FINAL SCORE', 0
+str_press_enter_cnt db 'PRESS ENTER TO CONTINUE', 0
+
+str_game_over       db 'GAME OVER', 0
+str_go_score        db 'FINAL SCORE:', 0
+str_go_coins        db 'COINS:', 0
+str_go_time         db 'TIME:', 0
+str_press_enter_ttl db 'PRESS ENTER FOR TITLE', 0
+
+; ==============================================================================
+; HELPER: DrawString8x8
+; Purpose:   Renders a null-terminated uppercase ASCII string at (x, y) using
+;            the 8x8 bitmap font tables (hud_font_digits, hud_font_letters,
+;            and ui_font_extra).
+; Inputs:    Stack parameters:
+;              [bp+10] = x (starting screen X)
+;              [bp+8]  = y (screen Y)
+;              [bp+6]  = string offset (null-terminated)
+;              [bp+4]  = color (0..255)
+; Outputs:   Draws characters left-to-right (8px advance per char)
+; Registers: Preserves ALL (cleans 8 bytes from stack)
+; ==============================================================================
+DrawString8x8:
+    push bp
+    mov bp, sp
+    push ax
+    push bx
+    push cx
+    push si
+
+    mov bx, [bp+10]                 ; BX = current screen X
+    mov si, [bp+6]                  ; SI = pointer to string
+
+.str_loop:
+    xor ah, ah
+    mov al, [si]                    ; AL = next ASCII character
+    cmp al, 0                       ; Null terminator?
+    je .str_done
+
+    cmp al, ' '                     ; Space character -> just advance X by 8
+    je .str_advance
+
+    ; Check digits '0'..'9'
+    cmp al, '0'
+    jb .check_symbols
+    cmp al, '9'
+    ja .check_letters
+    sub al, '0'
+    shl ax, 3
+    add ax, hud_font_digits
+    jmp .draw_char
+
+.check_letters:
+    ; Lookup letter in hud_font_letters or ui_font_extra
+    mov cx, hud_font_letters + (14 * 8) ; 'A'
+    cmp al, 'A'
+    je .use_cx
+    mov cx, ui_font_extra + (3 * 8)     ; 'B'
+    cmp al, 'B'
+    je .use_cx
+    mov cx, hud_font_letters + (1 * 8)  ; 'C'
+    cmp al, 'C'
+    je .use_cx
+    mov cx, hud_font_letters + (9 * 8)  ; 'D'
+    cmp al, 'D'
+    je .use_cx
+    mov cx, hud_font_letters + (4 * 8)  ; 'E'
+    cmp al, 'E'
+    je .use_cx
+    mov cx, ui_font_extra + (4 * 8)     ; 'F'
+    cmp al, 'F'
+    je .use_cx
+    mov cx, ui_font_extra + (2 * 8)     ; 'G'
+    cmp al, 'G'
+    je .use_cx
+    mov cx, hud_font_letters + (13 * 8) ; 'H'
+    cmp al, 'H'
+    je .use_cx
+    mov cx, hud_font_letters + (5 * 8)  ; 'I'
+    cmp al, 'I'
+    je .use_cx
+    mov cx, ui_font_extra + (6 * 8)     ; 'K'
+    cmp al, 'K'
+    je .use_cx
+    mov cx, hud_font_letters + (8 * 8)  ; 'L'
+    cmp al, 'L'
+    je .use_cx
+    mov cx, hud_font_letters + (11 * 8) ; 'M'
+    cmp al, 'M'
+    je .use_cx
+    mov cx, hud_font_letters + (6 * 8)  ; 'N'
+    cmp al, 'N'
+    je .use_cx
+    mov cx, hud_font_letters + (2 * 8)  ; 'O'
+    cmp al, 'O'
+    je .use_cx
+    mov cx, ui_font_extra + (1 * 8)     ; 'P'
+    cmp al, 'P'
+    je .use_cx
+    mov cx, hud_font_letters + (3 * 8)  ; 'R'
+    cmp al, 'R'
+    je .use_cx
+    mov cx, hud_font_letters + (0 * 8)  ; 'S'
+    cmp al, 'S'
+    je .use_cx
+    mov cx, hud_font_letters + (10 * 8) ; 'T'
+    cmp al, 'T'
+    je .use_cx
+    mov cx, ui_font_extra + (0 * 8)     ; 'U'
+    cmp al, 'U'
+    je .use_cx
+    mov cx, hud_font_letters + (12 * 8) ; 'V'
+    cmp al, 'V'
+    je .use_cx
+    mov cx, hud_font_letters + (7 * 8)  ; 'W'
+    cmp al, 'W'
+    je .use_cx
+    mov cx, hud_font_letters + (15 * 8) ; 'X'
+    cmp al, 'X'
+    je .use_cx
+    mov cx, ui_font_extra + (5 * 8)     ; 'Y'
+    cmp al, 'Y'
+    je .use_cx
+    jmp .str_advance
+
+.check_symbols:
+    mov cx, hud_font_letters + (16 * 8) ; '-'
+    cmp al, '-'
+    je .use_cx
+    mov cx, ui_font_extra + (7 * 8)     ; '!'
+    cmp al, '!'
+    je .use_cx
+    mov cx, ui_font_extra + (8 * 8)     ; ':'
+    cmp al, ':'
+    je .use_cx
+    mov cx, ui_font_extra + (9 * 8)     ; '+'
+    cmp al, '+'
+    je .use_cx
+    mov cx, ui_font_extra + (10 * 8)    ; '='
+    cmp al, '='
+    je .use_cx
+    mov cx, ui_font_extra + (11 * 8)    ; '>'
+    cmp al, '>'
+    je .use_cx
+    mov cx, ui_font_extra + (12 * 8)    ; '|'
+    cmp al, '|'
+    je .use_cx
+    jmp .str_advance
+
+.use_cx:
+    mov ax, cx
+
+.draw_char:
+    push bx                         ; x
+    push word [bp+8]                ; y
+    push ax                         ; glyph address
+    push word [bp+4]                ; color
+    call DrawGlyph8x8
+
+.str_advance:
+    add bx, 8
+    inc si
+    jmp .str_loop
+
+.str_done:
+    pop si
+    pop cx
+    pop bx
+    pop ax
+    pop bp
+    ret 8
+
+; ==============================================================================
+; 1. TITLE SCREEN (Section 5.12 & Figure 1)
+; Procedure: DrawTitleScreen
+; Purpose:   Renders the main Title Screen with brick border, ground strip,
+;            "SUPER MARIO ENGINE" title, interactive START GAME / EXIT menu box,
+;            Mario & Goomba sprites, and team credits.
+; Inputs:    Reads [title_menu_selection] (0 = START GAME, 1 = EXIT)
+; Outputs:   Renders Title Screen and flips buffer to VGA memory
+; Registers: Preserves ALL
+; ==============================================================================
+DrawTitleScreen:
+    push ax
+    push cx
+
+    ; 1. Fill background with sky blue
+    push COLOR_SKY
+    call ClearFrameBuffer
+
+    ; 2. Draw top and bottom brick borders (cols 0..19)
+    xor cx, cx
+.title_horiz_bricks:
+    mov ax, cx
+    shl ax, 4                       ; x = col * 16
+
+    push ax
+    push 0                          ; Top row (y = 0)
+    push TILE_BRICK
+    call DrawTile
+
+    push ax
+    push 176                        ; Bottom border row (y = 176)
+    push TILE_BRICK
+    call DrawTile
+
+    inc cx
+    cmp cx, GRID_COLS
+    jb .title_horiz_bricks
+
+    ; 3. Draw left (x=0) and right (x=304) vertical brick pillars + ground strip (y=160)
+    mov cx, 1                       ; rows 1..10
+.title_vert_bricks:
+    mov ax, cx
+    shl ax, 4                       ; y = row * 16
+
+    push 0
+    push ax
+    push TILE_BRICK
+    call DrawTile
+
+    push 304
+    push ax
+    push TILE_BRICK
+    call DrawTile
+
+    inc cx
+    cmp cx, 11
+    jb .title_vert_bricks
+
+    ; Ground floor inside frame (cols 1..18 at y=160)
+    mov cx, 1
+.title_ground_loop:
+    mov ax, cx
+    shl ax, 4
+    push ax
+    push 160
+    push TILE_GROUND
+    call DrawTile
+    inc cx
+    cmp cx, 19
+    jb .title_ground_loop
+
+    ; 4. Draw Game Title Banner ("SUPER MARIO" with drop shadow + "ENGINE")
+    push 117
+    push 33
+    push str_title_super
+    push COLOR_BLACK                ; Drop shadow
+    call DrawString8x8
+
+    push 116
+    push 32
+    push str_title_super
+    push COLOR_UI_RED               ; Red title text
+    call DrawString8x8
+
+    push 136
+    push 48
+    push str_title_engine
+    push COLOR_HUD_TEXT             ; White subtitle
+    call DrawString8x8
+
+    ; 5. Draw Menu Box (x=96, y=76, w=128, h=56) with white border
+    push 96
+    push 76
+    push 128
+    push 56
+    push COLOR_HUD_TEXT
+    call FillRect
+
+    push 98
+    push 78
+    push 124
+    push 52
+    push COLOR_BLACK
+    call FillRect
+
+    ; Draw START GAME option (highlighted gold if title_menu_selection == 0)
+    mov ax, COLOR_HUD_TEXT
+    cmp byte [title_menu_selection], 0
+    jne .draw_start_opt
+    push 108
+    push 88
+    push str_menu_cursor            ; '>' cursor
+    push COLOR_UI_GOLD
+    call DrawString8x8
+    mov ax, COLOR_UI_GOLD
+.draw_start_opt:
+    push 124
+    push 88
+    push str_menu_start
+    push ax
+    call DrawString8x8
+
+    ; Draw EXIT option (highlighted gold if title_menu_selection == 1)
+    mov ax, COLOR_HUD_TEXT
+    cmp byte [title_menu_selection], 1
+    jne .draw_exit_opt
+    push 108
+    push 108
+    push str_menu_cursor            ; '>' cursor
+    push COLOR_UI_GOLD
+    call DrawString8x8
+    mov ax, COLOR_UI_GOLD
+.draw_exit_opt:
+    push 124
+    push 108
+    push str_menu_exit
+    push ax
+    call DrawString8x8
+
+    ; 6. Draw decorative Mario & Goomba sprites standing on ground (y = 144)
+    push 36
+    push 144
+    push spr_mario_small_stand
+    push 0
+    call DrawSprite
+
+    push 268
+    push 144
+    push spr_goomba_walk
+    push 0
+    call DrawSprite
+
+    ; 7. Draw Team Credits centered on bottom brick bar (y = 180)
+    push 76
+    push 180
+    push str_team_credits
+    push COLOR_HUD_TEXT
+    call DrawString8x8
+
+    call FlipFrameBuffer
+    pop cx
+    pop ax
+    ret
+
+; ==============================================================================
+; 2. PAUSE OVERLAY (Section 5.12 & Figure 12)
+; Procedure: DrawPauseOverlay
+; Purpose:   Draws a centered "PAUSED" dialog box directly over the current
+;            gameplay screen without erasing the background picture.
+; Inputs:    None
+; Outputs:   Draws overlay box into buffer and flips to VGA memory
+; Registers: Preserves ALL
+; ==============================================================================
+DrawPauseOverlay:
+    ; Outer white frame (x=84, y=72, w=152, h=52)
+    push 84
+    push 72
+    push 152
+    push 52
+    push COLOR_HUD_TEXT
+    call FillRect
+
+    ; Inner solid black box (x=86, y=74, w=148, h=48)
+    push 86
+    push 74
+    push 148
+    push 48
+    push COLOR_BLACK
+    call FillRect
+
+    ; "PAUSED" in gold (centered at x=136, y=84)
+    push 136
+    push 84
+    push str_paused_hdr
+    push COLOR_UI_GOLD
+    call DrawString8x8
+
+    ; "PRESS P TO RESUME" in white (centered at x=92, y=104)
+    push 92
+    push 104
+    push str_paused_sub
+    push COLOR_HUD_TEXT
+    call DrawString8x8
+
+    call FlipFrameBuffer
+    ret
+
+; ==============================================================================
+; 3. LIFE-LOST SCREEN (Section 5.8 & Figure 7b)
+; Procedure: DrawLifeLostScreen
+; Purpose:   Displays black screen with "WORLD 1-1", Small Mario sprite,
+;            remaining lives count, and "LIVES LEFT" for ~2 seconds after death.
+; Inputs:    Reads [lives]
+; Outputs:   Renders Life-Lost screen and flips buffer to VGA memory
+; Registers: Preserves ALL
+; ==============================================================================
+DrawLifeLostScreen:
+    push ax
+
+    push COLOR_BLACK
+    call ClearFrameBuffer
+
+    ; "WORLD 1-1" centered at x=124, y=48
+    push 124
+    push 48
+    push str_world_1_1
+    push COLOR_HUD_TEXT
+    call DrawString8x8
+
+    ; Small Mario sprite at x=116, y=88
+    push 116
+    push 88
+    push spr_mario_small_stand
+    push 0
+    call DrawSprite
+
+    ; "X" at x=148, y=92
+    push 148
+    push 92
+    push str_x_mult
+    push COLOR_HUD_TEXT
+    call DrawString8x8
+
+    ; Remaining lives count (2 digits) at x=168, y=92
+    xor ah, ah
+    mov al, [lives]
+    push 168
+    push 92
+    push 2
+    push 0
+    push ax
+    call DrawDecimalPadded
+
+    ; "LIVES LEFT" in gold centered at x=120, y=132
+    push 120
+    push 132
+    push str_lives_left
+    push COLOR_UI_GOLD
+    call DrawString8x8
+
+    call FlipFrameBuffer
+    pop ax
+    ret
+
+; ==============================================================================
+; 4. LEVEL COMPLETE SCREEN (Section 5.11 & Figure 10)
+; Procedure: DrawLevelCompleteScreen
+; Purpose:   Displays the Level Complete recap screen with a gold border,
+;            current score, coins, time left x 50 bonus, and final score.
+;            (Note: Caller/WinSequence adds time_bonus to score before or here.)
+; Inputs:    Reads [score_high], [score_low], [coins], [level_time]
+; Outputs:   Renders Level Complete screen and flips buffer to VGA memory
+; Registers: Preserves ALL
+; ==============================================================================
+DrawLevelCompleteScreen:
+    push ax
+    push bx
+    push dx
+
+    push COLOR_UI_DARK_BG
+    call ClearFrameBuffer
+
+    ; Outer gold border frame (x=16, y=14, w=288, h=172)
+    push 16
+    push 14
+    push 288
+    push 172
+    push COLOR_UI_GOLD
+    call FillRect
+
+    ; Inner dark background (x=19, y=17, w=282, h=166)
+    push 19
+    push 17
+    push 282
+    push 166
+    push COLOR_UI_DARK_BG
+    call FillRect
+
+    ; Header: "LEVEL COMPLETE!" in gold (x=100, y=30)
+    push 100
+    push 30
+    push str_lvl_complete
+    push COLOR_UI_GOLD
+    call DrawString8x8
+
+    ; Row 1: "SCORE" + 6-digit score
+    push 56
+    push 56
+    push str_lbl_score
+    push COLOR_HUD_TEXT
+    call DrawString8x8
+
+    push 164
+    push 56
+    push 6
+    push word [score_high]
+    push word [score_low]
+    call DrawDecimalPadded
+
+    ; Row 2: "COINS" + "X" + 2-digit coins
+    push 56
+    push 74
+    push str_lbl_coins
+    push COLOR_HUD_TEXT
+    call DrawString8x8
+
+    push 164
+    push 74
+    push str_x_mult
+    push COLOR_HUD_TEXT
+    call DrawString8x8
+
+    xor ah, ah
+    mov al, [coins]
+    push 180
+    push 74
+    push 2
+    push 0
+    push ax
+    call DrawDecimalPadded
+
+    ; Row 3: "TIME LEFT" + 3-digit time
+    push 56
+    push 92
+    push str_lbl_time_left
+    push COLOR_HUD_TEXT
+    call DrawString8x8
+
+    push 164
+    push 92
+    push 3
+    push 0
+    push word [level_time]
+    call DrawDecimalPadded
+
+    ; Compute Time Bonus = level_time * 50 (up to 300 * 50 = 15,000, fits in 16-bit AX)
+    mov ax, [level_time]
+    mov bx, 50
+    mul bx                          ; DX:AX = level_time * 50
+    mov bx, ax                      ; Save time bonus in BX
+
+    ; Row 4: "TIME BONUS" + "+" + 5-digit bonus
+    push 56
+    push 110
+    push str_lbl_time_bonus
+    push COLOR_HUD_TEXT
+    call DrawString8x8
+
+    push 164
+    push 110
+    push str_x_mult + 1             ; Just use '+' via DrawGlyph8x8 below
+    pop ax                          ; Clean dummy push
+
+    push 164
+    push 110
+    push ui_font_extra + (9 * 8)    ; '+' glyph
+    push COLOR_HUD_TEXT
+    call DrawGlyph8x8
+
+    push 180
+    push 110
+    push 5
+    push 0
+    push bx
+    call DrawDecimalPadded
+
+    ; Row 5: "FINAL SCORE" + 6-digit score in gold
+    push 56
+    push 132
+    push str_lbl_final_score
+    push COLOR_HUD_TEXT
+    call DrawString8x8
+
+    push 164
+    push 132
+    push 6
+    push word [score_high]
+    push word [score_low]
+    call DrawDecimalPadded
+
+    ; Footer prompt: "PRESS ENTER TO CONTINUE" in green (x=68, y=162)
+    push 68
+    push 162
+    push str_press_enter_cnt
+    push COLOR_UI_GREEN
+    call DrawString8x8
+
+    call FlipFrameBuffer
+    pop dx
+    pop bx
+    pop ax
+    ret
+
+; ==============================================================================
+; 5. GAME OVER SCREEN (Section 5.12 & Figure 11)
+; Procedure: DrawGameOverScreen
+; Purpose:   Displays black Game Over screen with red border, final score,
+;            coins, time, and prompt to return to Title screen.
+; Inputs:    Reads [score_high], [score_low], [coins], [level_time]
+; Outputs:   Renders Game Over screen and flips buffer to VGA memory
+; Registers: Preserves ALL
+; ==============================================================================
+DrawGameOverScreen:
+    push ax
+
+    push COLOR_BLACK
+    call ClearFrameBuffer
+
+    ; Outer red border frame (x=28, y=24, w=264, h=152)
+    push 28
+    push 24
+    push 264
+    push 152
+    push COLOR_UI_RED
+    call FillRect
+
+    ; Inner black area (x=31, y=27, w=258, h=146)
+    push 31
+    push 27
+    push 258
+    push 146
+    push COLOR_BLACK
+    call FillRect
+
+    ; Header: "GAME OVER" in red (x=124, y=48)
+    push 124
+    push 48
+    push str_game_over
+    push COLOR_UI_RED
+    call DrawString8x8
+
+    ; "FINAL SCORE:" + 6-digit score (x=84, y=82)
+    push 84
+    push 82
+    push str_go_score
+    push COLOR_HUD_TEXT
+    call DrawString8x8
+
+    push 188
+    push 82
+    push 6
+    push word [score_high]
+    push word [score_low]
+    call DrawDecimalPadded
+
+    ; "COINS:" + 2-digit coins (x=68, y=106)
+    push 68
+    push 106
+    push str_go_coins
+    push COLOR_UI_GOLD
+    call DrawString8x8
+
+    xor ah, ah
+    mov al, [coins]
+    push 124
+    push 106
+    push 2
+    push 0
+    push ax
+    call DrawDecimalPadded
+
+    ; "TIME:" + 3-digit time (x=172, y=106)
+    push 172
+    push 106
+    push str_go_time
+    push COLOR_UI_GOLD
+    call DrawString8x8
+
+    push 220
+    push 106
+    push 3
+    push 0
+    push word [level_time]
+    call DrawDecimalPadded
+
+    ;
