@@ -73,6 +73,11 @@ PHYS_STOMP_HIGH     equ 0FB80h      ; Higher bounce when Space is held (-4.5 px/
 FLAT_TIME_TICKS     equ 18          ; ~1 second at 18.2 FPS
 SHELL_GRACE_TICKS   equ 8           ; 8 frames immunity after kicking shell
 INVULN_TIME_TICKS   equ 36          ; ~2 seconds invulnerability at 18.2 FPSF
+;6.Cutscene & Death Sequence Constants (Phase 5 - Step 3)
+STATE_DYING         equ 7           ; 1.5s death hop-and-fall cutscene state
+DEATH_ANIM_TICKS    equ 27          ; 1.5 seconds at 18.2 FPS (27 frames)
+DEATH_HOP_VY        equ 0FC00h      ; Initial upward death hop (-4.0 px/frame)
+FLAGPOLE_BONUS_PTS  equ 1000        ; Base points for grabbing the flagpole
 
 
 ; PROGRAM ENTRY POINT & CODE LOGIC
@@ -124,6 +129,10 @@ GameMasterLoop:
     jne .not_game_over
     jmp .do_game_over
 .not_game_over:
+    cmp al, STATE_DYING
+    jne .not_dying
+    jmp .do_dying
+.not_dying:
     jmp GameMasterLoop
 
 ; -------------------------------------------------------------------------
@@ -220,9 +229,12 @@ GameMasterLoop:
     cmp byte [mario_dead_flag], 1
     jne .render_playing
 
-    dec byte [lives]
-    mov byte [game_state], STATE_LIFE_LOST
-    mov word [state_timer], 36        ; ~2 seconds at 18.2 FPS
+    ; Trigger 1.5-second death hop-and-fall cutscene (STATE_DYING)
+    mov byte [mario_dead_flag], 0
+    mov byte [game_state], STATE_DYING
+    mov word [state_timer], DEATH_ANIM_TICKS
+    mov word [mario_vx], 0
+    mov word [mario_vy], DEATH_HOP_VY
     jmp GameMasterLoop
 
 .render_playing:
@@ -285,11 +297,57 @@ GameMasterLoop:
     mov byte [game_state], STATE_GAME_OVER
     mov word [state_timer], 72        ; ~4 seconds at 18.2 FPS
     jmp GameMasterLoop
-
 ; -------------------------------------------------------------------------
-; STATE 4: FLAGPOLE SLIDE & WALK TO CASTLE
+; STATE 7: 1.5s PLAYER DEATH HOP-AND-FALL CUTSCENE
+; -------------------------------------------------------------------------
+.do_dying:
+    ; Brief 4-tick freeze frame at start of death before upward hop
+    cmp word [state_timer], DEATH_ANIM_TICKS - 4
+    jg .dying_render
+
+    ; Apply gravity and update vertical position (ignores tile collisions)
+    mov ax, [mario_vy]
+    add ax, PHYS_GRAVITY
+    cmp ax, PHYS_MAX_FALL
+    jle .dying_store_vy
+    mov ax, PHYS_MAX_FALL
+.dying_store_vy:
+    mov [mario_vy], ax
+    add [mario_world_y], ax
+
+.dying_render:
+    push COLOR_SKY
+    call ClearFrameBuffer
+    call DrawScrolledMap
+    call DrawMushroom
+    call DrawEnemies
+    call DrawMarioAnimated
+    call DrawHUD
+    call FlipFrameBuffer
+
+    dec word [state_timer]
+    jnz GameMasterLoop
+
+    ; Cutscene complete: decrement lives and show "WORLD 1-1 / LIVES LEFT"
+    dec byte [lives]
+    mov byte [game_state], STATE_LIFE_LOST
+    mov word [state_timer], 36        ; ~2 seconds at 18.2 FPS
+    jmp GameMasterLoop
+; -------------------------------------------------------------------------
+; STATE 4: FLAGPOLE SLIDE & WALK TO CASTLE WITH TIME BONUS CONVERSION
 ; -------------------------------------------------------------------------
 .do_flagpole:
+    ; Award one-time flagpole grab bonus on first frame of slide
+    cmp word [state_timer], 0
+    jne .fp_slide_step
+    mov word [level_clear_bonus], 0
+    mov word [level_clear_bonus + 2], 0
+    push FLAGPOLE_BONUS_PTS
+    call AddScore
+
+.fp_slide_step:
+    inc word [state_timer]
+
     ; Slide Mario down to ground Y = 144 (or 128 if Super Mario)
     mov bx, 144
     cmp byte [mario_form], 1
@@ -310,26 +368,35 @@ GameMasterLoop:
     shl bx, 8
     mov [mario_world_y], bx
     mov byte [mario_facing], 0
-    inc word [state_timer]
 
     mov ax, [mario_world_x]
     shr ax, 8
     cmp ax, 944
-    jge .fp_finish
+    jge .fp_convert_time
 
     add word [mario_world_x], 0200h   ; Walk right 2 px/frame
     jmp .fp_render
 
-.fp_finish:
-    ; Add remaining time bonus (level_time * 50) to score before Level Complete screen
-    mov ax, [level_time]
-    mov bx, 50
-    mul bx
-    mov [level_clear_bonus], ax
-    mov [level_clear_bonus + 2], dx
-    push ax
-    call AddScore
+.fp_convert_time:
+    ; Convert remaining level_time into score (50 pts per second) smoothly
+    cmp word [level_time], 0
+    je .fp_finish
 
+    ; Drain up to 5 seconds per frame so countdown is fast & visible on HUD
+    mov cx, 5
+    cmp word [level_time], 5
+    jae .fp_drain_loop
+    mov cx, [level_time]
+.fp_drain_loop:
+    dec word [level_time]
+    add word [level_clear_bonus], 50
+    adc word [level_clear_bonus + 2], 0
+    push 50
+    call AddScore
+    loop .fp_drain_loop
+    jmp .fp_render
+
+.fp_finish:
     mov byte [game_state], STATE_LEVEL_CLEAR
     mov word [state_timer], 90        ; ~5 seconds (or press ENTER)
     jmp GameMasterLoop
@@ -378,20 +445,75 @@ GameMasterLoop:
     jmp GameMasterLoop
 
 ; Subroutine: SetupProgram
-; Purpose: Initializes system components, off-screen frame buffer, and interrupts.
+; Purpose: Initializes video mode, frame buffer, safe Ctrl+C exit, and hardware ISRs.
 SetupProgram:
+    push ax
+    push dx
+    push ds
+
     call InitVideoMode13h           ; Switch to VGA Mode 13h (320x200)
     call InitFrameBuffer            ; Allocate off-screen render buffer
+
+    ; Route Ctrl+C / Ctrl+Break (INT 23h) to SafeBreakExit so vectors always restore
+    mov ax, cs
+    mov ds, ax
+    mov dx, SafeBreakExit
+    mov ah, 25h
+    mov al, 23h
+    int 21h
+
     call HookKeyboardISR            ; Hook INT 09h custom keyboard handler
     call HookTimerISR               ; Hook INT 08h system timer handler
+
+    pop ds
+    pop dx
+    pop ax
     ret
 
+; Handler: SafeBreakExit
+; Purpose: Guarantees hardware vectors & text mode are restored if Ctrl+C occurs.
+SafeBreakExit:
+    jmp CleanExit
+
 ; Subroutine: CleanExit
-; Purpose: Safely restores vectors, text mode, and returns control to DOS.
+; Purpose:    100% fail-safe restoration of INT 08h, INT 09h, allocated memory,
+;             and 80x25 text mode across every exit path.
 CleanExit:
-    call UnhookTimerISR             ; Restore original INT 08h vector BEFORE exit
-    call UnhookKeyboardISR          ; Restore original INT 09h vector BEFORE exit
-    call RestoreTextMode            ; Restore 80x25 text mode before exit
+    cli                             ; Protect vector restoration from IRQs
+    mov ax, cs
+    mov ds, ax
+    mov es, ax
+    sti
+
+    ; 1. Restore original BIOS timer (INT 08h) and keyboard (INT 09h) vectors
+    call UnhookTimerISR             ; Restores INT 08h if [timer_hooked] == 1
+    call UnhookKeyboardISR          ; Restores INT 09h if hooked
+
+    ; 2. Free allocated 64,000-byte off-screen frame buffer segment (if allocated)
+    mov ax, [frame_buffer_seg]
+    cmp ax, VGA_SEGMENT
+    je .skip_free_fb
+    mov dx, cs
+    add dx, 1000h
+    cmp ax, dx                      ; Skip DOS free if fallback CS+1000h was used
+    je .skip_free_fb
+    mov es, ax
+    mov ah, 49h                     ; DOS Free Allocated Memory Block
+    int 21h
+.skip_free_fb:
+
+    ; 3. Flush BIOS keyboard buffer so exit keypresses don't leak into DOS prompt
+.flush_kbd_buf:
+    mov ah, 01h
+    int 16h
+    jz .restore_screen
+    mov ah, 00h
+    int 16h
+    jmp .flush_kbd_buf
+
+.restore_screen:
+    ; 4. Restore standard 80x25 color text mode (Mode 03h) and exit to DOS
+    call RestoreTextMode
     mov ah, 4Ch                     ; INT 21h, AH=4Ch: Terminate Program
     mov al, 00h                     ; Return Code 0 (Clean exit)
     int 21h
@@ -2755,33 +2877,28 @@ UpdateMarioPhysics:
     ; STEP 2: HORIZONTAL MOVEMENT & SINGLE-AXIS X TILE COLLISION
     ; ==========================================================================
     mov ax, [mario_world_x]
-    add ax, [mario_vx]              ; Candidate new 8.8 world_x
+    mov bx, [mario_vx]
+    add ax, bx                      ; Candidate new 8.8 world_x
 
-    ; Prevent negative underflow past world X = 0
-    cmp ax, 0
+    ; Prevent unsigned underflow below X = 0 (only possible when mario_vx < 0)
+    cmp bx, 0
     jge .check_x_right_limit
-    xor ax, ax
+    jc .commit_x_candidate          ; CF = 1 means no borrow past 0
+    xor ax, ax                      ; Underflowed below 0 -> clamp to X = 0
     mov word [mario_vx], 0
     jmp .commit_x_candidate
 
 .check_x_right_limit:
-    cmp ax, ((LEVEL_WIDTH_PX - MARIO_HITBOX_W) << 8) & 0FFFFh
+    cmp ax, 0FF00h                  ; Max unsigned 16-bit 8.8 position (255.0 px)
     jbe .commit_x_candidate
-    mov ax, ((LEVEL_WIDTH_PX - MARIO_HITBOX_W) << 8) & 0FFFFh
+    mov ax, 0FF00h
     mov word [mario_vx], 0
 
 .commit_x_candidate:
     mov [mario_world_x], ax
-
-    ; Extract whole-pixel bounding box:
-    ;   left_x   = high byte of mario_world_x
-    ;   right_x  = left_x + 15
-    ;   top_y    = high byte of mario_world_y + 1 (1px inset prevents snagging)
-    ;   bottom_y = high byte of mario_world_y + height - 2
     mov bx, [mario_world_x]
     mov bl, bh
     xor bh, bh                      ; BX = left_x (pixels)
-
     mov dx, [mario_world_y]
     mov dl, dh
     xor dh, dh                      ; DX = top_y (pixels)
@@ -3101,9 +3218,9 @@ DrawMarioAnimated:
     mov bx, [mario_world_y]
     shr bx, 8
 
-    push si
     push ax
     push bx
+    push si
     push cx
     call DrawSprite
 
@@ -3193,7 +3310,7 @@ UpdateEnemies:
     ; Whole-pixel World X
     mov ax, [si + 4]
     mov al, ah
-    cbw                             ; AX = signed pixel world_x
+    xor ah, ah              ; AX = unsigned pixel world_x (0..255)
 
     ; Despawn if > 32px left of camera
     mov dx, [camera_x]
@@ -3785,18 +3902,14 @@ enemy_table:
 ; Format: type, state, dir, timer, x_fp, y_fp, vx_fp, vy_fp
 initial_enemies_data:
     db ETYPE_GOOMBA, ESTATE_INACTIVE, DIR_LEFT, 0
-    dw 0C00h, 9000h, 0, 0           ; Col 12 (X=192)
+    dw 0A000h, 9000h, 0, 0          ; X = 160 px (Col 10)
     db ETYPE_GOOMBA, ESTATE_INACTIVE, DIR_LEFT, 0
-    dw 1200h, 9000h, 0, 0           ; Col 18 (X=288)
+    dw 0C000h, 9000h, 0, 0          ; X = 192 px (Col 12)
     db ETYPE_GOOMBA, ESTATE_INACTIVE, DIR_LEFT, 0
-    dw 1B00h, 9000h, 0, 0           ; Col 27 (X=432)
+    dw 0D800h, 9000h, 0, 0          ; X = 216 px (Col 13.5)
     db ETYPE_KOOPA,  ESTATE_INACTIVE, DIR_LEFT, 0
-    dw 2200h, 9000h, 0, 0           ; Col 34 (X=544)
-    db ETYPE_KOOPA,  ESTATE_INACTIVE, DIR_LEFT, 0
-    dw 2D00h, 9000h, 0, 0           ; Col 45 (X=720)
-    db ETYPE_GOOMBA, ESTATE_INACTIVE, DIR_LEFT, 0
-    dw 3000h, 9000h, 0, 0           ; Col 48 (X=768)
-    times (2 * ENEMY_REC_SIZE) db 0 ; 2 unused slots
+    dw 0F000h, 9000h, 0, 0          ; X = 240 px (Col 15)
+    times (4 * ENEMY_REC_SIZE) db 0 ; 4 unused slots
 ; ==============================================================================
 ; MODULE 12 & MODULE 13: BLOCKS, POWER-UPS, SCORING & HUD
 ; Author: Talia (Phase 4 - Step 3)
