@@ -39,16 +39,16 @@ MAX_SCORE      equ 999999      ; Maximum score cap
 MAX_ACTIVE_ENEMIES  equ 8           ; Max active on-screen enemies
 CAMERA_MID_X   equ 160         ; Mid-screen boundary for camera scroll
 
-;4.Physics Constants in 8.8 Fixed-Point Format 
-PHYS_ACCEL     equ 0020h       ; Walk acceleration (0.125 px/frame)
-PHYS_FRICTION   equ 0010h       ; Friction decel (0.0625 px/frame)
-PHYS_MAX_WALK   equ 0180h       ; Max walk speed (1.5 px/frame)
-PHYS_MAX_RUN    equ 0280h       ; Max run speed (2.5 px/frame)
-PHYS_GRAVITY     equ 0040h       ; Gravity per frame (0.25 px/frame)
-PHYS_JUMP_START  equ 0FA80h      ; Initial jump speed (-5.5 px/frame)
-PHYS_JUMP_CUTOFF  equ 0FE00h      ; Variable jump cut-off (-2.0 px/frame)
-PHYS_MAX_FALL     equ 0400h       ; Max terminal fall speed (4.0 px/frame)
-PHYS_STOMP_BOUNCE equ 0FD00h      ; Stomp bounce speed (-3.0 px/frame)
+;4.Physics Constants in 12.4 Fixed-Point Format (12-bit int, 4-bit frac = 1/16 px)
+PHYS_ACCEL        equ 0002h     ; Walk acceleration (0.125 px/frame)
+PHYS_FRICTION     equ 0001h     ; Friction decel (0.0625 px/frame)
+PHYS_MAX_WALK     equ 0018h     ; Max walk speed (1.5 px/frame)
+PHYS_MAX_RUN      equ 0028h     ; Max run speed (2.5 px/frame)
+PHYS_GRAVITY      equ 0004h     ; Gravity per frame (0.25 px/frame)
+PHYS_JUMP_START   equ 0FFA8h    ; Initial jump speed (-5.5 px/frame)
+PHYS_JUMP_CUTOFF  equ 0FFE0h    ; Variable jump cut-off (-2.0 px/frame)
+PHYS_MAX_FALL     equ 0040h     ; Max terminal fall speed (4.0 px/frame)
+PHYS_STOMP_BOUNCE equ 0FFD0h    ; Stomp bounce speed (-3.0 px/frame)
 
 ;5.Enemy & Shell Constants (Phase 4 - Step 2)
 ENEMY_REC_SIZE      equ 12          ; Bytes per enemy record
@@ -65,18 +65,18 @@ ESTATE_SHELL_SLIDE  equ 4           ; Sliding Koopa shell
 DIR_LEFT            equ -1
 DIR_RIGHT           equ 1
 
-GOOMBA_SPEED        equ 0080h       ; 0.5 px/frame (8.8)
-KOOPA_SPEED         equ 00C0h       ; 0.75 px/frame (8.8)
-SHELL_SPEED         equ 0300h       ; 3.0 px/frame (8.8)
-PHYS_STOMP_HIGH     equ 0FB80h      ; Higher bounce when Space is held (-4.5 px/frame)
+GOOMBA_SPEED        equ 0008h       ; 0.5 px/frame (12.4)
+KOOPA_SPEED         equ 000Ch       ; 0.75 px/frame (12.4)
+SHELL_SPEED         equ 0030h       ; 3.0 px/frame (12.4)
+PHYS_STOMP_HIGH     equ 0FFB8h      ; Higher bounce when Space is held (-4.5 px/frame)
 
 FLAT_TIME_TICKS     equ 18          ; ~1 second at 18.2 FPS
 SHELL_GRACE_TICKS   equ 8           ; 8 frames immunity after kicking shell
-INVULN_TIME_TICKS   equ 36          ; ~2 seconds invulnerability at 18.2 FPSF
+INVULN_TIME_TICKS   equ 36          ; ~2 seconds invulnerability at 18.2 FPS
 ;6.Cutscene & Death Sequence Constants (Phase 5 - Step 3)
 STATE_DYING         equ 7           ; 1.5s death hop-and-fall cutscene state
 DEATH_ANIM_TICKS    equ 27          ; 1.5 seconds at 18.2 FPS (27 frames)
-DEATH_HOP_VY        equ 0FC00h      ; Initial upward death hop (-4.0 px/frame)
+DEATH_HOP_VY        equ 0FFC0h      ; Initial upward death hop (-4.0 px/frame)
 FLAGPOLE_BONUS_PTS  equ 1000        ; Base points for grabbing the flagpole
 
 
@@ -97,6 +97,7 @@ Start:
 GameMasterLoop:
     call WaitNextFrame              ; Lock loop speed to hardware timer (18.2 FPS)
     inc word [frame_counter]
+    call ProcessGameControls        ; Update held & rising-edge input flags
 
     ; Dispatch based on current game_state
    ; Dispatch based on current game_state
@@ -140,23 +141,25 @@ GameMasterLoop:
 ; -------------------------------------------------------------------------
 .do_title:
     ; Up/Down arrow selection between START GAME (0) and EXIT (1)
-    test byte [key_states + KEY_UP], 1
-    jz .title_check_down
+    cmp byte [ctrl_up_pressed], 1
+    jne .title_check_down
     mov byte [title_menu_selection], 0
 .title_check_down:
-    test byte [key_states + KEY_DOWN], 1
-    jz .title_check_esc
+    cmp byte [ctrl_down_pressed], 1
+    jne .title_check_esc
     mov byte [title_menu_selection], 1
 .title_check_esc:
-    test byte [key_states + KEY_ESC], 1
-    jnz .exit_to_dos
+    cmp byte [ctrl_esc_pressed], 1
+    je .exit_to_dos
 
     call DrawTitleScreen
 
-    ; Wait for ENTER key (scan code 1Ch)
-    test byte [key_states + KEY_ENTER], 1
-    jz GameMasterLoop
+    ; Wait for fresh ENTER key press (scan code 1Ch)
+    cmp byte [ctrl_enter_pressed], 1
+    je .title_enter_hit
+    jmp GameMasterLoop
 
+.title_enter_hit:
     ; If EXIT is selected, restore DOS vectors & exit cleanly
     cmp byte [title_menu_selection], 1
     je .exit_to_dos
@@ -174,24 +177,18 @@ GameMasterLoop:
 ; STATE 1: ACTIVE GAMEPLAY
 ; -------------------------------------------------------------------------
 .do_playing:
-    ; Check ESC to return to Title Screen
-    test byte [key_states + KEY_ESC], 1
-    jz .check_pause_key
+    ; Check ESC (rising edge) to return to Title Screen
+    cmp byte [ctrl_esc_pressed], 1
+    jne .check_pause_key
     mov byte [game_state], STATE_TITLE
     jmp GameMasterLoop
 
 .check_pause_key:
-    ; Check Pause toggle ('P' key = scan code 19h)
-    test byte [key_states + KEY_P], 1
-    jz .clear_pause_debounce
-    cmp byte [pause_debounce], 1
-    je .run_gameplay
-    mov byte [pause_debounce], 1
+    ; Check Pause toggle ('P' key rising edge)
+    cmp byte [ctrl_pause_pressed], 1
+    jne .run_gameplay
     mov byte [game_state], STATE_PAUSED
     jmp GameMasterLoop
-
-.clear_pause_debounce:
-    mov byte [pause_debounce], 0
 
 .run_gameplay:
     ; 1. Update Level Timer (18.2 Hz real-time clock)
@@ -213,7 +210,7 @@ GameMasterLoop:
 
     ; 4. Check Flagpole Win Trigger (World X >= 896 / col 56)
     mov ax, [mario_world_x]
-    shr ax, 8
+    sar ax, 4
     cmp ax, 896
     jb .check_death
 
@@ -262,17 +259,11 @@ GameMasterLoop:
     call DrawHUD
     call DrawPauseOverlay             ; Calls FlipFrameBuffer internally
 
-    ; Check 'P' key to unpause
-    test byte [key_states + KEY_P], 1
-    jz .paused_clear_debounce
-    cmp byte [pause_debounce], 1
-    je GameMasterLoop
-    mov byte [pause_debounce], 1
+    ; Check 'P' key (rising edge) to unpause
+    cmp byte [ctrl_pause_pressed], 1
+    jne .paused_done
     mov byte [game_state], STATE_PLAYING
-    jmp GameMasterLoop
-
-.paused_clear_debounce:
-    mov byte [pause_debounce], 0
+.paused_done:
     jmp GameMasterLoop
 
 ; -------------------------------------------------------------------------
@@ -342,6 +333,8 @@ GameMasterLoop:
     jne .fp_slide_step
     mov word [level_clear_bonus], 0
     mov word [level_clear_bonus + 2], 0
+    mov ax, [level_time]
+    mov [level_clear_time_saved], ax
     push FLAGPOLE_BONUS_PTS
     call AddScore
 
@@ -355,26 +348,26 @@ GameMasterLoop:
     sub bx, 16
 .fp_check_y:
     mov ax, [mario_world_y]
-    shr ax, 8
+    sar ax, 4
     cmp ax, bx
     jge .fp_walk_to_castle
 
     ; Slide down 4 pixels per frame
-    add word [mario_world_y], 0400h
+    add word [mario_world_y], 0040h
     jmp .fp_render
 
 .fp_walk_to_castle:
     ; Snap Y to ground and walk right toward end of level (X = 944)
-    shl bx, 8
+    shl bx, 4
     mov [mario_world_y], bx
     mov byte [mario_facing], 0
 
     mov ax, [mario_world_x]
-    shr ax, 8
+    sar ax, 4
     cmp ax, 944
     jge .fp_convert_time
 
-    add word [mario_world_x], 0200h   ; Walk right 2 px/frame
+    add word [mario_world_x], 0020h   ; Walk right 2 px/frame
     jmp .fp_render
 
 .fp_convert_time:
@@ -417,8 +410,8 @@ GameMasterLoop:
     call DrawLevelCompleteScreen
 
     ; Allow pressing ENTER (1Ch) to return immediately to Title Screen
-    test byte [key_states + KEY_ENTER], 1
-    jnz .lc_to_title
+    cmp byte [ctrl_enter_pressed], 1
+    je .lc_to_title
 
     dec word [state_timer]
     jnz GameMasterLoop
@@ -434,8 +427,8 @@ GameMasterLoop:
     call DrawGameOverScreen
 
     ; Allow pressing ENTER (1Ch) to return immediately to Title Screen
-    test byte [key_states + KEY_ENTER], 1
-    jnz .go_to_title
+    cmp byte [ctrl_enter_pressed], 1
+    je .go_to_title
 
     dec word [state_timer]
     jnz GameMasterLoop
@@ -1525,10 +1518,9 @@ UpdateCamera:
     push ax
     push bx
 
-    ; Extract whole-pixel world X from 8.8 fixed-point mario_world_x (high byte)
+    ; Extract whole-pixel world X from 12.4 fixed-point mario_world_x
     mov ax, [mario_world_x]
-    mov al, ah
-    xor ah, ah                      ; AX = mario_world_px (0..959)
+    sar ax, 4                       ; AX = mario_world_px (signed)
     mov bx, [camera_x]              ; BX = current camera_x (0..640)
 
     ; 1. Compute screen_x = mario_world_px - camera_x
@@ -1539,8 +1531,7 @@ UpdateCamera:
     jle updatecam_check_walls
 
     mov ax, [mario_world_x]
-    mov al, ah
-    xor ah, ah                      ; AX = mario_world_px
+    sar ax, 4                       ; AX = mario_world_px
     sub ax, CAMERA_MID_X            ; AX = candidate new_camera
 
     ; 3. Clamp new_camera <= MAX_CAMERA_X (640)
@@ -1558,13 +1549,12 @@ updatecam_check_monotonic:
 updatecam_check_walls:
     ; 5. Left edge invisible wall: if mario_world_px < camera_x, clamp to camera_x
     mov ax, [mario_world_x]
-    mov al, ah
-    xor ah, ah                      ; AX = mario_world_px
+    sar ax, 4                       ; AX = mario_world_px (signed)
     cmp ax, bx
     jge updatecam_check_right_end
 
-    mov ah, bl                      ; Set whole-pixel part = camera_x
-    xor al, al                      ; Clear fractional byte
+    mov ax, bx
+    shl ax, 4                       ; Convert camera_x whole pixels to 12.4 fixed-point
     mov [mario_world_x], ax
     mov word [mario_vx], 0          ; Stop horizontal velocity against left edge
     jmp updatecam_done
@@ -1574,7 +1564,7 @@ updatecam_check_right_end:
     cmp ax, LEVEL_WIDTH_PX - TILE_SIZE
     jbe updatecam_done
 
-    mov ax, ((LEVEL_WIDTH_PX - TILE_SIZE) << 8) & 0FFFFh
+    mov ax, ((LEVEL_WIDTH_PX - TILE_SIZE) << 4) & 0FFFFh
     mov [mario_world_x], ax
     mov word [mario_vx], 0
 
@@ -1924,15 +1914,28 @@ KeyboardISR:
     ; 1. Read raw scan code directly from keyboard I/O port 60h
     in al, KBD_DATA_PORT
 
-    ; 2. Filter extended prefix byte (E0h sent before Left/Right/Up/Down arrows)
+    ; 2. Track extended prefix byte (E0h) so AT/DOSBox fake shifts (E0 2A / E0 AA)
+    ;    emitted around arrow keys when NumLock is on do not toggle KEY_LSHIFT
     cmp al, SCAN_EXTENDED_E0
-    je .send_eoi                    ; Ignore E0h prefix; next IRQ carries actual code
+    jne .check_e0_fake_shift
+    mov byte [kbd_e0_prefix], 1
+    jmp .send_eoi
 
+.check_e0_fake_shift:
     ; 3. Separate make/break flag (bit 7) from 7-bit scan code index
     mov bl, al
     and bl, SCAN_CODE_MASK          ; BL = base scan code (0..127)
     xor bh, bh                      ; BX = 16-bit index into key_states
 
+    cmp byte [kbd_e0_prefix], 1
+    jne .check_make_break
+    mov byte [kbd_e0_prefix], 0
+    cmp bl, KEY_LSHIFT              ; Ignore E0 2Ah / E0 AAh fake Left Shift
+    je .send_eoi
+    cmp bl, 36h                     ; Ignore E0 36h / E0 B6h fake Right Shift
+    je .send_eoi
+
+.check_make_break:
     test al, SCAN_RELEASE_MASK      ; Check Bit 7 (1 = Break/Release, 0 = Make/Press)
     jnz .key_released
 
@@ -1954,10 +1957,10 @@ KeyboardISR:
     iret                            ; Interrupt return (restores IP, CS, and FLAGS)
 
 ;Hero (Mario) Data Structure
-mario_world_x  dw  0020h       ; World X position (8.8 fixed-point, 32px start)
-mario_world_y  dw  0090h       ; World Y position (8.8 fixed-point, standing on row 9)
-mario_vx       dw  0000h       ; Horizontal velocity (8.8 fixed-point)
-mario_vy       dw  0000h       ; Vertical velocity (8.8 fixed-point)
+mario_world_x  dw  0200h       ; World X position (12.4 fixed-point, 32px start)
+mario_world_y  dw  0900h       ; World Y position (12.4 fixed-point, standing on row 9)
+mario_vx       dw  0000h       ; Horizontal velocity (12.4 fixed-point)
+mario_vy       dw  0000h       ; Vertical velocity (12.4 fixed-point)
 mario_hp       db  HP_SMALL    ; Current health points (1 = Small, 2 = Super)
 mario_form     db  0           ; 0 = Small Mario, 1 = Super Mario
 mario_on_ground  db  0           ; 1 = Standing on solid floor, 0 = Airborne
@@ -1982,7 +1985,8 @@ mario_anim_frame    db 0
 mario_anim_timer    db 0
 mario_facing        db 0        ; 0 = Right, 1 = Left
 flagpole_y          dw 0        ; Current Y of sliding flag/Mario on pole
-level_clear_bonus   dd 0        ; Accumulated time bonus during tally
+level_clear_bonus      dd 0        ; Accumulated time bonus during tally
+level_clear_time_saved dw 0        ; Remaining time snapshot before tally drain
 frame_counter       dw 0
 mario_dead          db 0
 timer_subframes     db 0
@@ -1999,6 +2003,7 @@ scroll_fine_x       dw  0000h       ; Fine horizontal scroll offset (camera_x mo
 
 ;Keyboard Input Table 
 key_states          times 128 db 0  ;128-byte lookup array (1=pressed,0=released)
+kbd_e0_prefix       db  0           ;1 = previous scan byte was E0h extended prefix
 old_int09_offset    dw  0000h
 old_int09_segment   dw  0000h
 ;Module 2 Palette Verification Data
@@ -2388,11 +2393,17 @@ ctrl_jump_held      db  0           ; 1 = Spacebar currently held down
 ctrl_jump_pressed   db  0           ; 1 = Spacebar newly pressed this frame (edge trigger)
 ctrl_pause_pressed  db  0           ; 1 = 'P' newly pressed this frame (edge trigger)
 ctrl_esc_pressed    db  0           ; 1 = 'ESC' newly pressed this frame (edge trigger)
+ctrl_enter_pressed  db  0           ; 1 = 'ENTER' newly pressed this frame (edge trigger)
+ctrl_up_pressed     db  0           ; 1 = 'UP' newly pressed this frame (edge trigger)
+ctrl_down_pressed   db  0           ; 1 = 'DOWN' newly pressed this frame (edge trigger)
 
 ; Previous-frame edge-detection latches (prevents rapid toggling while held)
 prev_key_space      db  0
 prev_key_p          db  0
 prev_key_esc        db  0
+prev_key_enter      db  0
+prev_key_up         db  0
+prev_key_down       db  0
 
 ; Procedure: ProcessGameControls
 ; Purpose:   Reads Amna's 128-byte key_states lookup table and binds raw hardware
@@ -2471,6 +2482,50 @@ ProcessGameControls:
 
 .store_esc_edge:
     mov [ctrl_esc_pressed], ah
+
+    ; 6. Enter Key Binding ('ENTER' Key - rising edge trigger only)
+    mov al, [key_states + KEY_ENTER]
+    mov bl, [prev_key_enter]
+    mov [prev_key_enter], al
+
+    xor ah, ah
+    cmp al, 1
+    jne .store_enter_edge
+    cmp bl, 0
+    jne .store_enter_edge
+    mov ah, 1
+
+.store_enter_edge:
+    mov [ctrl_enter_pressed], ah
+
+    ; 7. Menu Up/Down Bindings (rising edge trigger)
+    mov al, [key_states + KEY_UP]
+    mov bl, [prev_key_up]
+    mov [prev_key_up], al
+
+    xor ah, ah
+    cmp al, 1
+    jne .store_up_edge
+    cmp bl, 0
+    jne .store_up_edge
+    mov ah, 1
+
+.store_up_edge:
+    mov [ctrl_up_pressed], ah
+
+    mov al, [key_states + KEY_DOWN]
+    mov bl, [prev_key_down]
+    mov [prev_key_down], al
+
+    xor ah, ah
+    cmp al, 1
+    jne .store_down_edge
+    cmp bl, 0
+    jne .store_down_edge
+    mov ah, 1
+
+.store_down_edge:
+    mov [ctrl_down_pressed], ah
 
     pop bx
     pop ax
@@ -2637,7 +2692,7 @@ updateclock_exit:
     pop ax
     ret
 ; ==============================================================================
-; MODULE 9 & MODULE 10: 8.8 FIXED-POINT PHYSICS & TILE COLLISION
+; MODULE 9 & MODULE 10: 12.4 FIXED-POINT PHYSICS & TILE COLLISION
 ; Author: Rayyan (Phase 4 - Step 1)
 ; ==============================================================================
 
@@ -2646,12 +2701,12 @@ MARIO_HITBOX_W      equ 16          ; Mario collision width (16 px)
 MARIO_H_SMALL       equ 16          ; Small Mario height (16 px)
 MARIO_H_SUPER       equ 32          ; Super Mario height (32 px)
 PIT_DEATH_Y         equ 192         ; World Y threshold for bottomless pit death
-MARIO_SPAWN_X       equ 2000h       ; 32.0 px in 8.8 fixed-point (32 << 8)
-MARIO_SPAWN_Y       equ 9000h       ; 144.0 px in 8.8 fixed-point (144 << 8, row 9)
-MARIO_SPAWN_Y_SUPER equ 8000h       ; 128.0 px in 8.8 fixed-point (128 << 8, tall)
+MARIO_SPAWN_X       equ 0200h       ; 32.0 px in 12.4 fixed-point (32 << 4)
+MARIO_SPAWN_Y       equ 0900h       ; 144.0 px in 12.4 fixed-point (144 << 4, row 9)
+MARIO_SPAWN_Y_SUPER equ 0800h       ; 128.0 px in 12.4 fixed-point (128 << 4, tall)
 
 ; Procedure: InitMarioPhysics
-; Purpose:   Resets Mario's 8.8 fixed-point position, velocity, ground state,
+; Purpose:   Resets Mario's 12.4 fixed-point position, velocity, ground state,
 ;            camera offset, and pit-death flag for level start or respawn.
 ; Inputs:    Reads [mario_form]
 ; Outputs:   Initializes [mario_world_x], [mario_world_y], [mario_vx], [mario_vy],
@@ -2786,7 +2841,7 @@ CollectWorldCoin:
     ret
 
 ; Procedure: UpdateMarioPhysics
-; Purpose:   Executes full 8.8 fixed-point horizontal & vertical physics with
+; Purpose:   Executes full 12.4 fixed-point horizontal & vertical physics with
 ;            single-axis tile collision detection, variable jump height,
 ;            ceiling head-bump reaction, floor snapping, and pit death.
 ; Inputs:    Reads [key_states], updates [mario_world_x], [mario_world_y],
@@ -2803,8 +2858,7 @@ UpdateMarioPhysics:
 
 ; Save previous frame's feet Y for enemy stomp detection
     mov ax, [mario_world_y]
-    mov al, ah
-    xor ah, ah
+    sar ax, 4
     add ax, MARIO_H_SMALL
     cmp byte [mario_form], 1
     jne .save_prev_feet
@@ -2812,13 +2866,13 @@ UpdateMarioPhysics:
 .save_prev_feet:
     mov [mario_prev_feet_y], ax
     ; ==========================================================================
-    ; STEP 1: HORIZONTAL ACCELERATION, SPRINT CAP, & FRICTION (8.8 FIXED-POINT)
+    ; STEP 1: HORIZONTAL ACCELERATION, SPRINT CAP, & FRICTION (12.4 FIXED-POINT)
     ; ==========================================================================
     ; Determine active max horizontal speed (walk vs run with Left Shift)
-    mov di, PHYS_MAX_WALK           ; Default max walk = 0180h (1.5 px/frame)
+    mov di, PHYS_MAX_WALK           ; Default max walk = 0018h (1.5 px/frame)
     cmp byte [key_states + KEY_LSHIFT], 1
     jne .check_horiz_keys
-    mov di, PHYS_MAX_RUN            ; Sprint max run = 0280h (2.5 px/frame)
+    mov di, PHYS_MAX_RUN            ; Sprint max run = 0028h (2.5 px/frame)
 
 .check_horiz_keys:
     mov al, [key_states + KEY_LEFT]
@@ -2833,6 +2887,7 @@ UpdateMarioPhysics:
 
     ; --- Accelerate Left ---
     mov byte [mario_facing_dir], 1  ; Facing left
+    mov byte [mario_facing], 1
     mov ax, [mario_vx]
     sub ax, PHYS_ACCEL              ; vx -= 0.125 px/frame
     mov bx, di
@@ -2845,6 +2900,7 @@ UpdateMarioPhysics:
 .accel_right:
     ; --- Accelerate Right ---
     mov byte [mario_facing_dir], 0  ; Facing right
+    mov byte [mario_facing], 0
     mov ax, [mario_vx]
     add ax, PHYS_ACCEL              ; vx += 0.125 px/frame
     cmp ax, di
@@ -2878,30 +2934,33 @@ UpdateMarioPhysics:
     ; ==========================================================================
     mov ax, [mario_world_x]
     mov bx, [mario_vx]
-    add ax, bx                      ; Candidate new 8.8 world_x
+    test bx, bx
+    js .move_left_x
 
-    ; Prevent unsigned underflow below X = 0 (only possible when mario_vx < 0)
-    cmp bx, 0
-    jge .check_x_right_limit
-    jc .commit_x_candidate          ; CF = 1 means no borrow past 0
-    xor ax, ax                      ; Underflowed below 0 -> clamp to X = 0
+    ; Moving right or stationary (vx >= 0)
+    add ax, bx                      ; Candidate new 12.4 world_x
+    jc .clamp_x_right
+    cmp ax, (LEVEL_WIDTH_PX - TILE_SIZE) << 4
+    jbe .commit_x_candidate
+
+.clamp_x_right:
+    mov ax, (LEVEL_WIDTH_PX - TILE_SIZE) << 4
     mov word [mario_vx], 0
     jmp .commit_x_candidate
 
-.check_x_right_limit:
-    cmp ax, 0FF00h                  ; Max unsigned 16-bit 8.8 position (255.0 px)
-    jbe .commit_x_candidate
-    mov ax, 0FF00h
+.move_left_x:
+    ; Moving left (vx < 0): add signed bx; CF = 1 means no unsigned borrow below 0
+    add ax, bx
+    jc .commit_x_candidate
+    xor ax, ax                      ; Underflowed below 0 -> clamp to X = 0
     mov word [mario_vx], 0
 
 .commit_x_candidate:
     mov [mario_world_x], ax
-    mov bx, [mario_world_x]
-    mov bl, bh
-    xor bh, bh                      ; BX = left_x (pixels)
+    mov bx, ax
+    sar bx, 4                       ; BX = left_x (pixels, 0..944)
     mov dx, [mario_world_y]
-    mov dl, dh
-    xor dh, dh                      ; DX = top_y (pixels)
+    sar dx, 4                       ; DX = top_y (signed pixels)
 
     mov si, dx
     add si, MARIO_H_SMALL - 2       ; Bottom sample Y for Small Mario
@@ -2918,11 +2977,20 @@ UpdateMarioPhysics:
     jmp .step_jump_and_gravity
 
 .check_right_wall:
-    ; Sample right edge (BX + 15) at top_y (DX) and bottom_y (SI)
+    ; Sample right edge (BX + 15) at top_y+1 (DX), waist (Super), and bottom_y (SI)
     add bx, MARIO_HITBOX_W - 1      ; BX = right_x
     call CheckPointSolid
     jc .resolve_right_wall
 
+    cmp byte [mario_form], 1
+    jne .check_right_bottom
+    push dx
+    add dx, 15                      ; Midpoint sample Y = top_y + 16
+    call CheckPointSolid
+    pop dx
+    jc .resolve_right_wall
+
+.check_right_bottom:
     push dx
     mov dx, si                      ; Sample bottom-right corner
     call CheckPointSolid
@@ -2933,17 +3001,25 @@ UpdateMarioPhysics:
     ; Snap flush to left face of collided tile: tile_left_x - 16
     and bx, 0FFF0h                  ; Tile left edge in pixels
     sub bx, MARIO_HITBOX_W          ; Flush Mario left_x
-    mov ah, bl
-    xor al, al
-    mov [mario_world_x], ax
+    shl bx, 4
+    mov [mario_world_x], bx
     mov word [mario_vx], 0
     jmp .step_jump_and_gravity
 
 .check_left_wall:
-    ; Sample left edge (BX) at top_y (DX) and bottom_y (SI)
+    ; Sample left edge (BX) at top_y+1 (DX), waist (Super), and bottom_y (SI)
     call CheckPointSolid
     jc .resolve_left_wall
 
+    cmp byte [mario_form], 1
+    jne .check_left_bottom
+    push dx
+    add dx, 15                      ; Midpoint sample Y = top_y + 16
+    call CheckPointSolid
+    pop dx
+    jc .resolve_left_wall
+
+.check_left_bottom:
     push dx
     mov dx, si                      ; Sample bottom-left corner
     call CheckPointSolid
@@ -2954,9 +3030,8 @@ UpdateMarioPhysics:
     ; Snap flush to right face of collided tile: tile_left_x + 16
     and bx, 0FFF0h
     add bx, TILE_SIZE
-    mov ah, bl
-    xor al, al
-    mov [mario_world_x], ax
+    shl bx, 4
+    mov [mario_world_x], bx
     mov word [mario_vx], 0
 
     ; ==========================================================================
@@ -3002,21 +3077,19 @@ UpdateMarioPhysics:
     ; STEP 4: VERTICAL MOVEMENT, SINGLE-AXIS Y COLLISION, & PIT DEATH
     ; ==========================================================================
     mov ax, [mario_world_y]
-    add ax, [mario_vy]              ; Candidate new 8.8 world_y
+    add ax, [mario_vy]              ; Candidate new 12.4 world_y
     mov [mario_world_y], ax
 
     ; Extract whole-pixel coordinates for vertical collision
     mov bx, [mario_world_x]
-    mov bl, bh
-    xor bh, bh                      ; BX = left_x
+    sar bx, 4                       ; BX = left_x
     add bx, 2                       ; Left sample X = left_x + 2 (2px inset)
 
     mov si, bx
     add si, MARIO_HITBOX_W - 5      ; Right sample X = left_x + 13 (2px inset)
 
     mov dx, [mario_world_y]
-    mov dl, dh
-    xor dh, dh                      ; DX = top_y (signed)
+    sar dx, 4                       ; DX = top_y (signed)
 
     ; Check Pit Death (whole-pixel Y >= 192)
     cmp dx, PIT_DEATH_Y
@@ -3047,18 +3120,17 @@ UpdateMarioPhysics:
     ; Head-bump reaction: snap Mario's top edge below the hit tile and zero vy
     and dx, 0FFF0h                  ; Tile top Y
     add dx, TILE_SIZE               ; Tile bottom Y
-    mov ah, dl
-    xor al, al
-    mov [mario_world_y], ax
+    shl dx, 4
+    mov [mario_world_y], dx
     mov word [mario_vy], 0
 
     ; Calculate block coordinates directly above center of Mario's head
     mov ax, [mario_world_x]
-    shr ax, 8
+    sar ax, 4
     add ax, 8                       ; Center X of Mario (world pixels)
 
     mov bx, [mario_world_y]
-    shr bx, 8
+    sar bx, 4
     dec bx                          ; 1 pixel above Mario's top edge
 
     push ax                         ; Arg 1: World X
@@ -3098,9 +3170,8 @@ UpdateMarioPhysics:
     jne .snap_mario_y
     sub dx, 16
 .snap_mario_y:
-    mov ah, dl
-    xor al, al
-    mov [mario_world_y], ax
+    shl dx, 4
+    mov [mario_world_y], dx
     mov word [mario_vy], 0
     mov byte [mario_on_ground], 1
     mov byte [mario_stomp_chain], 0 ; Reset stomp combo on landing
@@ -3209,14 +3280,14 @@ DrawMarioAnimated:
     or cx, SPR_FLAG_BLINK
 
 .do_draw:
-    ; Screen X = (mario_world_x >> 8) - camera_x
+    ; Screen X = (mario_world_x >> 4) - camera_x
     mov ax, [mario_world_x]
-    shr ax, 8
+    sar ax, 4
     sub ax, [camera_x]
 
-    ; Screen Y = (mario_world_y >> 8)
+    ; Screen Y = (mario_world_y >> 4)
     mov bx, [mario_world_y]
-    shr bx, 8
+    sar bx, 4
 
     push ax
     push bx
@@ -3309,8 +3380,7 @@ UpdateEnemies:
 
     ; Whole-pixel World X
     mov ax, [si + 4]
-    mov al, ah
-    xor ah, ah              ; AX = unsigned pixel world_x (0..255)
+    sar ax, 4               ; AX = signed pixel world_x
 
     ; Despawn if > 32px left of camera
     mov dx, [camera_x]
@@ -3362,12 +3432,10 @@ UpdateEnemies:
     add [si + 4], ax                ; x_fp += vx_fp
 
     mov bx, [si + 4]
-    mov bl, bh
-    xor bh, bh                      ; BX = pixel X
+    sar bx, 4                       ; BX = pixel X
 
     mov dx, [si + 6]
-    mov dl, dh
-    xor dh, dh                      ; DX = pixel Y
+    sar dx, 4                       ; DX = pixel Y
 
     cmp byte [si + 2], DIR_LEFT
     je .check_left
@@ -3432,8 +3500,7 @@ UpdateEnemies:
     add [si + 6], ax                ; y_fp += vy_fp
 
    mov dx, [si + 6]
-    mov dl, dh
-    xor dh, dh
+    sar dx, 4
     cmp dx, PIT_DEATH_Y
     jl .check_enemy_floor
     jmp .despawn_enemy
@@ -3441,8 +3508,7 @@ UpdateEnemies:
 .check_enemy_floor:
     ; Floor check at (X + 8, Y + 16)
     mov bx, [si + 4]
-    mov bl, bh
-    xor bh, bh
+    sar bx, 4
     add bx, 8
     add dx, 16
     push bx
@@ -3453,9 +3519,8 @@ UpdateEnemies:
 
     and dx, 0FFF0h
     sub dx, 16
-    mov ah, dl
-    xor al, al
-    mov [si + 6], ax
+    shl dx, 4
+    mov [si + 6], dx
     mov word [si + 10], 0
 
 .pair_collisions:
@@ -3498,18 +3563,14 @@ CheckEnemyVsEnemy:
     je .next_pair
 
     mov ax, [si + 4]
-    mov al, ah
-    xor ah, ah
+    sar ax, 4
     mov bx, [si + 6]
-    mov bl, bh
-    xor bh, bh
+    sar bx, 4
 
     mov cx, [di + 4]
-    mov cl, ch
-    xor ch, ch
+    sar cx, 4
     mov dx, [di + 6]
-    mov dl, dh
-    xor dh, dh
+    sar dx, 4
 
     push 16
     push 16
@@ -3608,13 +3669,11 @@ ResolveMarioEnemies:
 
 .prep_mario_box:
     mov ax, [mario_world_x]
-    mov al, ah
-    xor ah, ah
+    sar ax, 4
     add ax, 2                       ; Centered 12px hitbox X
 
     mov bx, [mario_world_y]
-    mov bl, bh
-    xor bh, bh                      ; Hitbox Y
+    sar bx, 4                       ; Hitbox Y
 
     mov dx, MARIO_H_SMALL
     cmp byte [mario_form], 1
@@ -3645,11 +3704,9 @@ ResolveMarioEnemies:
     push ax
     push bx
     mov ax, [si + 4]
-    mov al, ah
-    xor ah, ah                      ; Enemy X
+    sar ax, 4                       ; Enemy X
     mov bx, [si + 6]
-    mov bl, bh
-    xor bh, bh                      ; Enemy Y
+    sar bx, 4                       ; Enemy Y
 
     mov di, sp
     push 16
@@ -3675,8 +3732,7 @@ ResolveMarioEnemies:
 
     push ax
     mov ax, [si + 6]
-    mov al, ah
-    xor ah, ah
+    sar ax, 4
     add ax, 8
     cmp [mario_prev_feet_y], ax
     pop ax
@@ -3693,8 +3749,7 @@ ResolveMarioEnemies:
     push bx
     add ax, 6
     mov bx, [si + 4]
-    mov bl, bh
-    xor bh, bh
+    sar bx, 4
     add bx, 8
     cmp ax, bx
     pop bx
@@ -3737,7 +3792,7 @@ ResolveMarioEnemies:
     mov byte [mario_hp], HP_SMALL
     mov byte [mario_form], 0
     mov byte [mario_invuln_timer], INVULN_TIME_TICKS
-    add word [mario_world_y], 1000h ; Keep feet fixed (+16px)
+    add word [mario_world_y], 0100h ; Keep feet fixed (+16px in 12.4)
     jmp .done_enemies
 
 .next_slot:
@@ -3825,8 +3880,7 @@ DrawEnemies:
 
     ; Convert world_x to screen_x
     mov ax, [si + 4]
-    mov al, ah
-    xor ah, ah
+    sar ax, 4
     push ax
     call WorldToScreenX             ; AX = screen_x, CF = 1 if culled
     jc .next_draw
@@ -3834,8 +3888,7 @@ DrawEnemies:
     push ax                         ; Param 1: screen_x
 
     mov ax, [si + 6]
-    mov al, ah
-    xor ah, ah
+    sar ax, 4
     push ax                         ; Param 2: screen_y
 
     ; Pick sprite bitmap based on type & state
@@ -3898,17 +3951,17 @@ stomp_points_table:
 enemy_table:
     times (MAX_ACTIVE_ENEMIES * ENEMY_REC_SIZE) db 0
 
-; Initial level placement (4 Goombas + 2 Koopas on row 9 = Y 144 / 9000h)
+; Initial level placement (4 Goombas + 2 Koopas on row 9 = Y 144 / 0900h)
 ; Format: type, state, dir, timer, x_fp, y_fp, vx_fp, vy_fp
 initial_enemies_data:
     db ETYPE_GOOMBA, ESTATE_INACTIVE, DIR_LEFT, 0
-    dw 0A000h, 9000h, 0, 0          ; X = 160 px (Col 10)
+    dw 0A00h, 0900h, 0, 0           ; X = 160 px (Col 10)
     db ETYPE_GOOMBA, ESTATE_INACTIVE, DIR_LEFT, 0
-    dw 0C000h, 9000h, 0, 0          ; X = 192 px (Col 12)
+    dw 0C00h, 0900h, 0, 0           ; X = 192 px (Col 12)
     db ETYPE_GOOMBA, ESTATE_INACTIVE, DIR_LEFT, 0
-    dw 0D800h, 9000h, 0, 0          ; X = 216 px (Col 13.5)
+    dw 0D80h, 0900h, 0, 0           ; X = 216 px (Col 13.5)
     db ETYPE_KOOPA,  ESTATE_INACTIVE, DIR_LEFT, 0
-    dw 0F000h, 9000h, 0, 0          ; X = 240 px (Col 15)
+    dw 0F00h, 0900h, 0, 0           ; X = 240 px (Col 15)
     times (4 * ENEMY_REC_SIZE) db 0 ; 4 unused slots
 ; ==============================================================================
 ; MODULE 12 & MODULE 13: BLOCKS, POWER-UPS, SCORING & HUD
@@ -3921,16 +3974,16 @@ SCORE_BRICK         equ 50          ; Points for Super Mario breaking a brick
 SCORE_MUSHROOM      equ 1000        ; Points for collecting a Super Mushroom
 MAX_SCORE_LOW       equ 423Fh       ; Low word of 999,999 (000F423Fh)
 MAX_SCORE_HIGH      equ 000Fh       ; High word of 999,999 (000F423Fh)
-MUSHROOM_SPEED      equ 0100h       ; Mushroom horizontal speed (1.0 px/frame in 8.8)
+MUSHROOM_SPEED      equ 0010h       ; Mushroom horizontal speed (1.0 px/frame in 12.4)
 COLOR_HEART_EMPTY   equ 16h         ; Dark gray for empty health heart
 COLOR_HUD_GOLD      equ 2Ch         ; Gold/yellow for HUD labels
 
 ; Active Mushroom Entity Data
 mush_active         db  0           ; 1 = Mushroom currently active in world, 0 = None
-mush_world_x        dw  0000h       ; World X in 8.8 fixed-point
-mush_world_y        dw  0000h       ; World Y in 8.8 fixed-point
-mush_vx             dw  0000h       ; Horizontal velocity in 8.8 fixed-point
-mush_vy             dw  0000h       ; Vertical velocity in 8.8 fixed-point
+mush_world_x        dw  0000h       ; World X in 12.4 fixed-point
+mush_world_y        dw  0000h       ; World Y in 12.4 fixed-point
+mush_vx             dw  0000h       ; Horizontal velocity in 12.4 fixed-point
+mush_vy             dw  0000h       ; Vertical velocity in 12.4 fixed-point
 
 ; ------------------------------------------------------------------------------
 ; Minimal 8x8 Bitmap Font for HUD (Digits 0-9 + Letters A,C,D,E,H,I,L,M,N,O,R,S,T,V,W,X,-)
@@ -4132,13 +4185,11 @@ CheckMapCoinCollect:
 
     ; Get Mario's whole-pixel bounding box
     mov ax, [mario_world_x]
-    mov al, ah
-    xor ah, ah                      ; AX = left_x
+    sar ax, 4                       ; AX = left_x
     add ax, 2                       ; Inner hitbox left (left_x + 2)
 
     mov bx, [mario_world_y]
-    mov bl, bh
-    xor bh, bh                      ; BX = top_y
+    sar bx, 4                       ; BX = top_y
 
     ; Determine height (16 for Small, 32 for Super)
     mov dx, 15
@@ -4251,11 +4302,11 @@ SpawnMushroom:
     mov byte [mush_active], 1
 
     mov ax, [bp+6]
-    shl ax, 8                       ; Convert whole pixels to 8.8 fixed-point
+    shl ax, 4                       ; Convert whole pixels to 12.4 fixed-point
     mov [mush_world_x], ax
 
     mov ax, [bp+4]
-    shl ax, 8
+    shl ax, 4
     mov [mush_world_y], ax
 
     mov word [mush_vx], MUSHROOM_SPEED  ; Moves right (+1.0 px/frame)
@@ -4287,11 +4338,9 @@ UpdateMushroom:
     mov [mush_world_x], ax
 
     ; Check horizontal wall tile collision
-    mov al, ah
-    xor ah, ah                      ; AX = mush_px
+    sar ax, 4                       ; AX = mush_px
     mov bx, [mush_world_y]
-    mov bl, bh
-    xor bh, bh                      ; BX = mush_py
+    sar bx, 4                       ; BX = mush_py
     add bx, 8                       ; Vertical midpoint of mushroom
 
     cmp word [mush_vx], 0
@@ -4306,7 +4355,7 @@ UpdateMushroom:
     call IsSolidTile
     jnc .mush_vertical
     ; Hit right wall: snap to tile edge and reverse velocity
-    and word [mush_world_x], 0F000h
+    and word [mush_world_x], 0FF00h
     neg word [mush_vx]
     jmp .mush_vertical
 
@@ -4318,8 +4367,8 @@ UpdateMushroom:
     call IsSolidTile
     jnc .mush_vertical
     ; Hit left wall: snap right and reverse velocity
-    add word [mush_world_x], 1000h
-    and word [mush_world_x], 0F000h
+    add word [mush_world_x], 0100h
+    and word [mush_world_x], 0FF00h
     neg word [mush_vx]
 
 .mush_vertical:
@@ -4335,16 +4384,14 @@ UpdateMushroom:
 
     ; Check pit fall (y >= 192) or left off-screen (mush_px < camera_x - 32)
     mov bx, [mush_world_y]
-    mov bl, bh
-    xor bh, bh                      ; BX = mush_py
+    sar bx, 4                       ; BX = mush_py
     cmp bx, 192
     jb .mush_not_pit
     jmp .mush_despawn
 .mush_not_pit:
 
     mov ax, [mush_world_x]
-    mov al, ah
-    xor ah, ah                      ; AX = mush_px
+    sar ax, 4                       ; AX = mush_px
     mov cx, [camera_x]
     sub cx, 32
     jl .mush_check_floor
@@ -4376,8 +4423,12 @@ UpdateMushroom:
 
 .mush_landed:
     ; Snap mushroom to top of solid tile
-    and word [mush_world_y], 0F000h
+    and dx, 0FFF0h
+    sub dx, 16
+    shl dx, 4
+    mov [mush_world_y], dx
     mov word [mush_vy], 0
+    jmp .mush_check_mario
 
 .mush_done_near:
     jmp .mush_done
@@ -4385,18 +4436,14 @@ UpdateMushroom:
 .mush_check_mario:
  ; 3. Rectangle-overlap test with Mario
     mov ax, [mush_world_x]
-    mov al, ah
-    xor ah, ah                      ; AX = mush_x
+    sar ax, 4                       ; AX = mush_x
     mov bx, [mush_world_y]
-    mov bl, bh
-    xor bh, bh                      ; BX = mush_y
+    sar bx, 4                       ; BX = mush_y
 
     mov cx, [mario_world_x]
-    mov cl, ch
-    xor ch, ch                      ; CX = mario_x
+    sar cx, 4                       ; CX = mario_x
     mov dx, [mario_world_y]
-    mov dl, dh
-    xor dh, dh                      ; DX = mario_y
+    sar dx, 4                       ; DX = mario_y
 
     ; Horizontal overlap: mario_x < mush_x + 16 && mario_x + 16 > mush_x
     push ax
@@ -4435,7 +4482,7 @@ UpdateMushroom:
     jne .mush_done
     mov byte [mario_form], 1
     mov byte [mario_hp], HP_SUPER
-    sub word [mario_world_y], 1000h ; Shift y_top up by 16 pixels (16 << 8) so feet stay fixed
+    sub word [mario_world_y], 0100h ; Shift y_top up by 16 pixels (16 << 4) so feet stay fixed
     jmp .mush_done
 
 .mush_despawn:
@@ -4461,16 +4508,14 @@ DrawMushroom:
     jne .drawmush_done
 
     mov ax, [mush_world_x]
-    mov al, ah
-    xor ah, ah
+    sar ax, 4
     push ax
     call WorldToScreenX             ; AX = signed screen_x, CF=1 if culled
     jc .drawmush_done
 
     push ax                         ; Param 1: screen_x
     mov bx, [mush_world_y]
-    mov bl, bh
-    xor bh, bh
+    sar bx, 4
     push bx                         ; Param 2: screen_y
     push spr_mushroom               ; Param 3: bitmap address
     push 0                          ; Param 4: flags (16x16, normal)
@@ -4932,7 +4977,7 @@ DrawHUD:
     call DrawGlyph8x8
     push 292
     push 0
-    push hud_font_letters + (14 * 8); 'A'
+    push ui_font_extra + (1 * 8)    ; 'P'
     push COLOR_HUD_GOLD
     call DrawGlyph8x8
 
@@ -5537,7 +5582,7 @@ DrawLevelCompleteScreen:
     push ax
     call DrawDecimalPadded
 
-    ; Row 3: "TIME LEFT" + 3-digit time
+    ; Row 3: "TIME LEFT" + 3-digit saved time before tally drain
     push 56
     push 92
     push str_lbl_time_left
@@ -5548,14 +5593,11 @@ DrawLevelCompleteScreen:
     push 92
     push 3
     push 0
-    push word [level_time]
+    push word [level_clear_time_saved]
     call DrawDecimalPadded
 
-    ; Compute Time Bonus = level_time * 50 (up to 300 * 50 = 15,000, fits in 16-bit AX)
-    mov ax, [level_time]
-    mov bx, 50
-    mul bx                          ; DX:AX = level_time * 50
-    mov bx, ax                      ; Save time bonus in BX
+    ; Read accumulated Time Bonus (level_clear_time_saved * 50, fits in 16-bit AX)
+    mov bx, [level_clear_bonus]
 
     ; Row 4: "TIME BONUS" + "+" + 5-digit bonus
     push 56
@@ -5716,7 +5758,9 @@ ResetLevelAndMario:
     ; Restore original level map
     call ResetMap
 
-    ; Reset Mario state & coordinates (X = 32, Y = 144 or 128 if Super)
+    ; Reset Mario form/health and coordinates (X = 32, Y = 144)
+    mov byte [mario_form], 0
+    mov byte [mario_hp], HP_SMALL
     call InitMarioPhysics
     mov byte [mario_facing], 0
     mov byte [mario_invuln_timer], 0
